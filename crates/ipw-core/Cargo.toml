@@ -1,0 +1,10 @@
+[package]
+name = "ipw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure base Rust library for causal health econometrics (IPW, AIPW, Entropy Balancing, Abadie-Imbens Matching, SMD balance diagnostics)."
+
+[dependencies]
