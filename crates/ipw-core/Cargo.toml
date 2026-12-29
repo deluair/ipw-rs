@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Pure base Rust library for causal health econometrics (IPW, AIPW, Entropy Balancing, Abadie-Imbens Matching, SMD balance diagnostics)."
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
