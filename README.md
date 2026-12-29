@@ -348,6 +348,66 @@ fn run_pipeline(y: Vec<f64>, d: Vec<u8>, x_flat: Vec<f64>, p: usize) -> Result<(
 
 ---
 
+## Python, R & Stata Wrappers (Zero Extra Crates)
+
+PhD researchers in Python, R, and Stata can call the compiled pure-Rust `ipw` binary (`crates/ipw-cli`, built via `cargo build --release`) directly without PyO3, extendr, or any extra Rust crate. Each wrapper auto-discovers the compiled binary via `IPW_BIN`, `$CARGO_TARGET_DIR/release/ipw`, `target/release/ipw`, or `PATH`, marshals inputs via temporary CSV/JSON at full 17-digit IEEE-754 precision, and cleans up temporary files automatically.
+
+### Python (`wrappers/python/ipw_py.py`)
+
+Requires only the Python standard library and `numpy`. Accepts `(y, d, X)` NumPy arrays, pandas DataFrames / column dicts, or CSV paths, and returns typed dataclasses with `numpy.ndarray` fields (`coefficients`, `se_mle`, `se_hc0`, `ci`, `potential_outcomes`, `gamma_treated`, `control_dual_multipliers`, `smd_pre`, `smd_post`, etc.).
+
+```python
+import numpy as np
+from wrappers.python import ipw_py as ipw
+
+# Pass NumPy arrays (y, d, X) or data="benchmarks/data/parity.csv"
+aipw = ipw.estimate_aipw(y, d, X, estimand="ate")
+ato  = ipw.estimate_ipw(y, d, X, estimand="ato")
+ebal = ipw.estimate_ebal(y, d, X, estimand="att", moments=1)
+bal  = ipw.compute_balance(y, d, X, method="ipw", estimand="ato")
+print(aipw.estimate, aipw.se_eif, aipw.ci, bal.max_abs_smd_post)
+```
+
+Run the built-in example or doctests:
+
+```bash
+python3 wrappers/python/ipw_py.py
+python3 -m doctest -v wrappers/python/ipw_py.py
+```
+
+### R (`wrappers/r/ipw.R`)
+
+Uses `data.table::fwrite` (with base-R `write.csv` fallback) and `jsonlite::fromJSON` (with a built-in pure base-R RFC-8259 JSON parser fallback), returning tidy S3 lists and `data.frame`s (`$summary`, `$estimates`, `$coefficients`, `$covariates`).
+
+```r
+source("wrappers/r/ipw.R")
+
+suite <- ipw_estimate(df, outcome = "y", treatment = "d", covariates = c("x1", "x2", "x3"))
+suite$estimates            # tidy data.frame across IPW, AIPW, EBal, Matching
+aipw  <- ipw_aipw(df, outcome = "y", treatment = "d", estimand = "ate")
+bal   <- ipw_balance(df, outcome = "y", treatment = "d", method = "ipw", estimand = "ato")
+bal$covariates             # tidy pre/post SMD, VR, and KS data.frame
+```
+
+### Stata (`wrappers/stata/ipw.ado`)
+
+Exports the estimation sample via `export delimited` at `%24.17g` precision, invokes `ipw` through `shell`, parses JSON in pure Mata, and posts results to both `e()` (including `e(b)`, `e(V)`, `e(sample)` for `ereturn display`, `_b[]`, `_se[]`, and `esttab`) and `r()` scalars.
+
+```stata
+adopath ++ "wrappers/stata"
+
+ipw y d x1 x2 x3, method(aipw) estimand(ate)
+display e(estimate) " (SE = " e(se) "), r(tau) = " r(tau)
+
+ipw y d x1 x2 x3, method(ipw) estimand(ato)
+ipw y d x1 x2 x3, method(ebal) estimand(att) moments(1)
+ipw y d x1 x2 x3, method(match) estimand(att) metric(mahalanobis)
+ipw y d x1 x2 x3, method(balance) balmethod(ipw) estimand(ato) loveplot
+ipw y d x1 x2 x3, method(estimate)
+```
+
+---
+
 ## Honest Limitations & Engineering Notes
 
 1. **Where pure Rust wins most vs. where BLAS / C parsers remain competitive:** On `m4` ($N = 100{,}000$, $p = 15$), pure Rust leads sharply in sorting- and loop-bound stages — **8.97x** in `balance_ms` (`32.74` vs. `293.65 ms`), **3.13x** in 1D PS `matching_ms` (`21.61` vs. `67.72 ms`), and **2.78x** in `ps_mle_ms` (`14.75` vs. `41.02 ms`). Against `pandas`' C CSV parser and Apple Accelerate BLAS on `m4`, pure-`std` `load_ms` (`47.03` vs. `10.38 ms`, **0.22x**), `ipw_ms` (`8.89` vs. `6.70 ms`, **0.75x**), and `aipw_ms` (`25.67` vs. `25.00 ms`, **0.97x**) are slower or roughly tied. Against StataNow 19.5 SE on `mm4`, Rust leads every stage by **5.69x** to **21.13x**. On `b1` (`benchmarks/parity_summary.json`), the largest speedup (**37.29x**, `99.87` vs. `3,724.00 ms`) occurs on `real_cms_hrrp.csv` ($N = 9{,}573$) where full multivariate Mahalanobis matching dominates.
@@ -370,6 +430,10 @@ ipw-rs/
 │   │   ├── src/                # propensity, ipw, aipw, ebal, matching, balance, inference, linalg, stats, io, rng, data, error, lib
 │   │   └── tests/              # Unit & integration test suites
 │   └── ipw-cli/                # Zero-dependency CLI binary `ipw` (depends only on ipw-core)
+├── wrappers/
+│   ├── python/ipw_py.py        # Zero-extra-crate Python wrapper (NumPy arrays + doctests)
+│   ├── r/ipw.R                 # Zero-extra-crate R wrapper (data.table::fwrite + tidy lists/data.frames)
+│   └── stata/ipw.ado           # Zero-extra-crate Stata .ado wrapper (shell + Mata JSON -> e()/r())
 ├── benchmarks/
 │   ├── results.json            # Live fleet benchmark output (Rust, Python, R 4.6.2, StataNow 19.5 SE)
 │   ├── parity_summary.json     # Same-host b1 parity & peak RSS summary
