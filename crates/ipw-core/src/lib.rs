@@ -37,12 +37,12 @@ pub mod rng;
 pub mod stats;
 
 pub use aipw::{
-    estimate_aipw, estimate_aipw_from_propensity, AipwConfig, AipwEstimate, OutcomeModelFit,
-    OutcomeModelSpec,
+    estimate_aipw, estimate_aipw_from_propensity, estimate_aipw_from_propensity_cached, AipwConfig,
+    AipwEstimate, AipwOutcomeCache, OutcomeModelFit, OutcomeModelSpec,
 };
 pub use balance::{
-    compute_balance, format_love_plot_ascii, BalanceConfig, BalanceDiagnostics,
-    CovariateBalanceRow, SmdDenominator,
+    compute_balance, compute_balance_batch, format_love_plot_ascii, BalanceConfig,
+    BalanceDiagnostics, CovariateBalanceRow, SmdDenominator,
 };
 pub use data::{Estimand, ObservationalData};
 pub use ebal::{

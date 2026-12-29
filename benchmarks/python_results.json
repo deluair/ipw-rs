@@ -2,10 +2,11 @@
   "python_version": "3.12.3",
   "numpy_version": "2.6.0",
   "statsmodels_version": "0.15.0",
-  "peak_rss_mb": 405.01171875,
+  "peak_rss_mb": 415.22265625,
+  "scale_ms_median": 5041.351020976435,
   "parity": {
     "command": "parity",
-    "elapsed_ms": 739.9201120133512,
+    "elapsed_ms": 1168.8896139967255,
     "n_obs": 2000,
     "n_treated": 846,
     "n_control": 1154,
@@ -2222,31 +2223,32 @@
     "n_treated": 42026,
     "n_control": 57974,
     "n_features": 15,
-    "cold_end_to_end_ms": 5015.920675999951,
-    "cold_load_ms": 32.655899005476385,
-    "cold_compute_ms": 4983.259686996462,
+    "cold_end_to_end_ms": 4865.457178995712,
+    "cold_load_ms": 53.239237022353336,
+    "cold_compute_ms": 4812.212874006946,
     "warm_end_to_end_runs_ms": [
-      3782.1805519924965,
-      4500.287728995318,
-      4243.941499007633
+      5155.669337982545,
+      4818.301525985589,
+      5654.032849008217
     ],
     "warm_compute_runs_ms": [
-      3706.017234013416,
-      4410.369029996218,
-      4170.146415010095
+      5041.351020976435,
+      4720.9763700084295,
+      5589.1924719908275
     ],
-    "median_end_to_end_ms": 4243.941499007633,
-    "median_compute_ms": 4170.146415010095,
-    "median_ms": 4170.146415010095,
-    "peak_rss_mb": 405.01171875,
+    "median_end_to_end_ms": 5155.669337982545,
+    "median_compute_ms": 5041.351020976435,
+    "median_ms": 5041.351020976435,
+    "scale_ms_median": 5041.351020976435,
+    "peak_rss_mb": 415.22265625,
     "stage_medians_ms": {
-      "load_ms": 76.16035197861493,
-      "ps_mle_ms": 520.922422001604,
-      "ipw_ms": 78.50026001688093,
-      "aipw_ms": 542.2454969957471,
-      "ebal_ms": 975.6895219907165,
-      "matching_ms": 325.74332199874334,
-      "balance_ms": 1807.9150760022458
+      "load_ms": 97.32251998502761,
+      "ps_mle_ms": 568.0853469821159,
+      "ipw_ms": 102.48852000222541,
+      "aipw_ms": 418.26424599275924,
+      "ebal_ms": 1211.9610639929306,
+      "matching_ms": 369.283103995258,
+      "balance_ms": 2539.5198299956974
     },
     "propensity_mle": {
       "parameter_names": [
@@ -3743,7 +3745,7 @@
   },
   "real_cms_hrrp": {
     "command": "parity",
-    "elapsed_ms": 5823.825305007631,
+    "elapsed_ms": 6113.272410002537,
     "n_obs": 9573,
     "n_treated": 4875,
     "n_control": 4698,
@@ -5166,7 +5168,7 @@
   },
   "real_cdc_places_usaleep": {
     "command": "parity",
-    "elapsed_ms": 438.77556300139986,
+    "elapsed_ms": 592.0680639974307,
     "n_obs": 1380,
     "n_treated": 691,
     "n_control": 689,

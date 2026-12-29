@@ -9,8 +9,8 @@ use crate::data::{Estimand, ObservationalData};
 use crate::error::{IpwError, Result};
 use crate::ipw::{apply_trim_policy, build_weights_from_resolved};
 use crate::linalg::{
-    axpy_unrolled4, dot_unrolled4, qr_ols, solve_spd_exact, weighted_gram, worker_count, Matrix,
-    NeumaierAccumulator,
+    axpy_unrolled4, dot_unrolled4, gram_accumulate_row_tile, qr_ols, qr_ols_indexed,
+    solve_spd_exact, weighted_gram, worker_count, Matrix, NeumaierAccumulator,
 };
 use crate::propensity::{
     fit_logistic_raw, fit_propensity_logistic, predict_logistic, LogisticConfig, PropensityModel,
@@ -673,12 +673,185 @@ fn compute_stacked_m_est_se(
     Ok(var.max(0.0).sqrt())
 }
 
+/// Reusable outcome regression cache across multiple AIPW estimands (ATE/ATT/ATC/ATO)
+/// sharing the same dataset, outcome model specification, and intercept setting.
+#[derive(Debug, Clone, Default)]
+pub struct AipwOutcomeCache {
+    /// Cached treated-arm parameters, full-sample predictions, and OLS Gram matrix.
+    treated: Option<(Vec<f64>, Vec<f64>, Option<Matrix>)>,
+    /// Cached control-arm parameters, full-sample predictions, and OLS Gram matrix.
+    control: Option<(Vec<f64>, Vec<f64>, Option<Matrix>)>,
+}
+
+impl AipwOutcomeCache {
+    /// Create an empty outcome regression cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Predict linear regression values `g0 + x * slopes` directly from `data.x()` in parallel.
+fn predict_linear_from_x(x: &Matrix, gamma: &[f64], include_intercept: bool) -> Vec<f64> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let x_slice = x.as_slice();
+    let g0 = if include_intercept { gamma[0] } else { 0.0 };
+    let slopes = if include_intercept {
+        &gamma[1..]
+    } else {
+        gamma
+    };
+    let mut preds = vec![0.0_f64; n];
+    let n_threads = worker_count(n, 16384);
+    if n_threads == 1 {
+        for (i, slot) in preds.iter_mut().enumerate().take(n) {
+            *slot = g0 + dot_unrolled4(&x_slice[i * p..(i + 1) * p], slopes);
+        }
+    } else {
+        let chunk = n.div_ceil(n_threads);
+        thread::scope(|s| {
+            let mut rest = preds.as_mut_slice();
+            let mut start = 0usize;
+            while start < n && !rest.is_empty() {
+                let take = chunk.min(n - start);
+                let (dst, tail) = rest.split_at_mut(take);
+                rest = tail;
+                let sub_x = &x_slice[start * p..(start + take) * p];
+                s.spawn(move || {
+                    for (local_i, slot) in dst.iter_mut().enumerate().take(take) {
+                        *slot = g0 + dot_unrolled4(&sub_x[local_i * p..(local_i + 1) * p], slopes);
+                    }
+                });
+                start += take;
+            }
+        });
+    }
+    preds
+}
+
+/// Build OLS arm information matrix `X_arm^T X_arm` directly from `data.x()` with optional
+/// implicit intercept column (zero `design_matrix` copy, 4-row register-tiled Gram accumulation).
+fn ols_arm_information_from_x(x: &Matrix, d: &[u8], arm: u8, include_intercept: bool) -> Matrix {
+    let n = x.nrows();
+    let p = x.ncols();
+    let k = p + usize::from(include_intercept);
+    let sq_len = k * k;
+    let x_slice = x.as_slice();
+    let n_threads = worker_count(n, 8192);
+    let accum_chunk = |start: usize, end: usize, sq: &mut [f64]| {
+        sq.fill(0.0);
+        if include_intercept {
+            let mut cnt = 0.0_f64;
+            let mut sum_x = vec![0.0_f64; p];
+            let mut sq_x = vec![0.0_f64; p * p];
+            for i in start..end {
+                if d[i] != arm {
+                    continue;
+                }
+                let row = &x_slice[i * p..(i + 1) * p];
+                cnt += 1.0;
+                axpy_unrolled4(&mut sum_x, 1.0, row);
+                gram_accumulate_row_tile(row, 1.0, p, &mut sq_x, 0, p, p);
+            }
+            sq[0] = cnt;
+            sq[1..(p + 1)].copy_from_slice(&sum_x[..p]);
+            for a in 0..p {
+                let dst = &mut sq[(a + 1) * k + (a + 1)..(a + 2) * k];
+                dst.copy_from_slice(&sq_x[a * p + a..(a + 1) * p]);
+            }
+        } else {
+            for i in start..end {
+                if d[i] != arm {
+                    continue;
+                }
+                let row = &x_slice[i * p..(i + 1) * p];
+                gram_accumulate_row_tile(row, 1.0, k, sq, 0, k, k);
+            }
+        }
+    };
+
+    let mut total_sq = vec![0.0_f64; sq_len];
+    if n_threads == 1 {
+        accum_chunk(0, n, &mut total_sq);
+    } else {
+        let chunk = n.div_ceil(n_threads);
+        let active_t = n.div_ceil(chunk);
+        let mut t_sq = vec![0.0_f64; active_t * sq_len];
+        let f_ref = &accum_chunk;
+        thread::scope(|s| {
+            let mut rest = t_sq.as_mut_slice();
+            for t in 0..active_t {
+                let start = t * chunk;
+                let end = (start + chunk).min(n);
+                let (slot, tail) = rest.split_at_mut(sq_len);
+                rest = tail;
+                s.spawn(move || f_ref(start, end, slot));
+            }
+        });
+        total_sq.copy_from_slice(&t_sq[..sq_len]);
+        for t in 1..active_t {
+            axpy_unrolled4(&mut total_sq, 1.0, &t_sq[t * sq_len..(t + 1) * sq_len]);
+        }
+    }
+
+    let mut mat = Matrix::zeros(k, k);
+    let m_slice = mat.as_mut_slice();
+    for a in 0..k {
+        for b in a..k {
+            let v = total_sq[a * k + b];
+            m_slice[a * k + b] = v;
+            m_slice[b * k + a] = v;
+        }
+    }
+    mat
+}
+
+fn fit_outcome_arm_full_fast(
+    data: &ObservationalData,
+    train_indices: &[usize],
+    names: &[String],
+    config: &AipwConfig,
+    arm: u8,
+) -> Result<(Vec<f64>, Vec<f64>, Option<Matrix>)> {
+    match config.outcome_model {
+        OutcomeModelSpec::LinearOls => {
+            let gamma = qr_ols_indexed(
+                data.x(),
+                data.y(),
+                train_indices,
+                None,
+                config.include_intercept,
+                None,
+            )?;
+            let preds = predict_linear_from_x(data.x(), &gamma, config.include_intercept);
+            let info = if data.x().ncols() <= 64 {
+                Some(ols_arm_information_from_x(
+                    data.x(),
+                    data.d(),
+                    arm,
+                    config.include_intercept,
+                ))
+            } else {
+                None
+            };
+            Ok((gamma, preds, info))
+        }
+        OutcomeModelSpec::LogisticMle => {
+            let design_all = data.design_matrix(config.include_intercept)?;
+            let (gamma, preds) =
+                fit_outcome_arm_full(&design_all, data.y(), train_indices, names, config)?;
+            Ok((gamma, preds, None))
+        }
+    }
+}
+
 /// Estimate Doubly Robust AIPW treatment effect using an already-fitted [`PropensityModel`]
-/// (full-sample mode; avoids redundant first-stage logistic MLE when running multiple estimands).
-pub fn estimate_aipw_from_propensity(
+/// and reusable [`AipwOutcomeCache`] so multi-estimand suites fit arm regressions once.
+pub fn estimate_aipw_from_propensity_cached(
     data: &ObservationalData,
     propensity: &PropensityModel,
     config: &AipwConfig,
+    cache: &mut AipwOutcomeCache,
 ) -> Result<AipwEstimate> {
     if config.cross_fit_folds.is_some() {
         return estimate_aipw(data, config);
@@ -697,9 +870,7 @@ pub fn estimate_aipw_from_propensity(
             context: "aipw::estimate_aipw_from_propensity propensity_scores".to_string(),
         });
     }
-    let y = data.y();
     let d = data.d();
-    let design_out = data.design_matrix(config.include_intercept)?;
     let out_names = data.design_names(config.include_intercept);
 
     let need_m1 = matches!(
@@ -711,27 +882,37 @@ pub fn estimate_aipw_from_propensity(
         Estimand::Ate | Estimand::Att | Estimand::Ato
     );
 
-    let mut treated_idx = Vec::with_capacity(data.n_treated());
-    let mut control_idx = Vec::with_capacity(data.n_control());
-    for (i, &di) in d.iter().enumerate() {
-        if di == 1 {
-            treated_idx.push(i);
-        } else {
-            control_idx.push(i);
+    if (need_m1 && cache.treated.is_none()) || (need_m0 && cache.control.is_none()) {
+        let mut treated_idx = Vec::with_capacity(data.n_treated());
+        let mut control_idx = Vec::with_capacity(data.n_control());
+        for (i, &di) in d.iter().enumerate() {
+            if di == 1 {
+                treated_idx.push(i);
+            } else {
+                control_idx.push(i);
+            }
+        }
+        if need_m1 && cache.treated.is_none() {
+            let entry = fit_outcome_arm_full_fast(data, &treated_idx, &out_names, config, 1)?;
+            cache.treated = Some(entry);
+        }
+        if need_m0 && cache.control.is_none() {
+            let entry = fit_outcome_arm_full_fast(data, &control_idx, &out_names, config, 0)?;
+            cache.control = Some(entry);
         }
     }
 
-    let (gamma_treated, m1_hat) = if need_m1 {
-        let (g1, p1) = fit_outcome_arm_full(&design_out, y, &treated_idx, &out_names, config)?;
-        (Some(g1), p1)
+    let (gamma_treated, m1_hat, info1_cached) = if need_m1 {
+        let (g1, p1, i1) = cache.treated.as_ref().unwrap();
+        (Some(g1.clone()), p1.clone(), i1.as_ref())
     } else {
-        (None, vec![0.0_f64; n])
+        (None, vec![0.0_f64; n], None)
     };
-    let (gamma_control, m0_hat) = if need_m0 {
-        let (g0, p0) = fit_outcome_arm_full(&design_out, y, &control_idx, &out_names, config)?;
-        (Some(g0), p0)
+    let (gamma_control, m0_hat, info0_cached) = if need_m0 {
+        let (g0, p0, i0) = cache.control.as_ref().unwrap();
+        (Some(g0.clone()), p0.clone(), i0.as_ref())
     } else {
-        (None, vec![0.0_f64; n])
+        (None, vec![0.0_f64; n], None)
     };
 
     let outcome_fit = OutcomeModelFit {
@@ -742,9 +923,21 @@ pub fn estimate_aipw_from_propensity(
         m0_hat,
     };
 
-    finalize_aipw_estimate(
+    let owned_design_out;
+    let design_out_opt = if config.outcome_model == OutcomeModelSpec::LinearOls
+        && propensity.include_intercept == config.include_intercept
+    {
+        None
+    } else {
+        owned_design_out = data.design_matrix(config.include_intercept)?;
+        Some(&owned_design_out)
+    };
+
+    finalize_aipw_estimate_fast(
         data,
-        &design_out,
+        design_out_opt,
+        info1_cached,
+        info0_cached,
         propensity.propensity_scores.clone(),
         Some(propensity),
         outcome_fit,
@@ -752,6 +945,17 @@ pub fn estimate_aipw_from_propensity(
         None,
         config,
     )
+}
+
+/// Estimate Doubly Robust AIPW treatment effect using an already-fitted [`PropensityModel`]
+/// (full-sample mode; avoids redundant first-stage logistic MLE when running multiple estimands).
+pub fn estimate_aipw_from_propensity(
+    data: &ObservationalData,
+    propensity: &PropensityModel,
+    config: &AipwConfig,
+) -> Result<AipwEstimate> {
+    let mut cache = AipwOutcomeCache::new();
+    estimate_aipw_from_propensity_cached(data, propensity, config, &mut cache)
 }
 
 /// Estimate Doubly Robust AIPW treatment effect and exact influence-function standard errors.
@@ -913,9 +1117,462 @@ pub fn estimate_aipw(data: &ObservationalData, config: &AipwConfig) -> Result<Ai
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_aipw_estimate(
+fn compute_stacked_m_est_se_fast(
     data: &ObservationalData,
-    design_out: &Matrix,
+    ps_model: &PropensityModel,
+    design_ps_opt: Option<&Matrix>,
+    design_out_opt: Option<&Matrix>,
+    info1_cached: Option<&Matrix>,
+    info0_cached: Option<&Matrix>,
+    e_eff: &[f64],
+    retained: &[bool],
+    deriv_active: &[bool],
+    m1_hat: &[f64],
+    m0_hat: &[f64],
+    gamma_treated: Option<&[f64]>,
+    gamma_control: Option<&[f64]>,
+    eif: &[f64],
+    tau: f64,
+    config: &AipwConfig,
+) -> Result<f64> {
+    if let (Some(d_ps), Some(d_out)) = (design_ps_opt, design_out_opt) {
+        return compute_stacked_m_est_se(
+            data,
+            ps_model,
+            d_ps,
+            d_out,
+            e_eff,
+            retained,
+            deriv_active,
+            m1_hat,
+            m0_hat,
+            gamma_treated,
+            gamma_control,
+            eif,
+            tau,
+            config,
+        );
+    }
+
+    // Zero-copy fast path operating directly on data.x() (matching intercept config, LinearOls).
+    let n = data.n_obs();
+    let nf = n as f64;
+    let p = data.n_features();
+    let inc_int = config.include_intercept;
+    let k = p + usize::from(inc_int);
+    let y = data.y();
+    let d = data.d();
+    let x_slice = data.x().as_slice();
+
+    let mut n_ret = 0usize;
+    let mut n1_ret = 0usize;
+    let mut n0_ret = 0usize;
+    let mut sum_h = 0.0_f64;
+    let mut sum_h_mdiff = 0.0_f64;
+    let mut sum_w1_ate = 0.0_f64;
+    let mut sum_w0_ate = 0.0_f64;
+    let mut sum_w0_att = 0.0_f64;
+    let mut sum_w1_atc = 0.0_f64;
+    let mut sum_w1_ato = 0.0_f64;
+    let mut sum_w0_ato = 0.0_f64;
+    let mut sum_w1_r1_ate = 0.0_f64;
+    let mut sum_w0_r0_ate = 0.0_f64;
+    let mut sum_w0_r0_att = 0.0_f64;
+    let mut sum_w1_r1_atc = 0.0_f64;
+    let mut sum_w1_r1_ato = 0.0_f64;
+    let mut sum_w0_r0_ato = 0.0_f64;
+
+    for i in 0..n {
+        if !retained[i] {
+            continue;
+        }
+        n_ret += 1;
+        let ei = e_eff[i];
+        let r1 = y[i] - m1_hat[i];
+        let r0 = y[i] - m0_hat[i];
+        let hi = ei * (1.0 - ei);
+        sum_h += hi;
+        sum_h_mdiff += hi * (m1_hat[i] - m0_hat[i]);
+        if d[i] == 1 {
+            n1_ret += 1;
+            let w1a = 1.0 / ei;
+            sum_w1_ate += w1a;
+            sum_w1_r1_ate += w1a * r1;
+            let w1c = (1.0 - ei) / ei;
+            sum_w1_atc += w1c;
+            sum_w1_r1_atc += w1c * r1;
+            let w1o = 1.0 - ei;
+            sum_w1_ato += w1o;
+            sum_w1_r1_ato += w1o * r1;
+        } else {
+            n0_ret += 1;
+            let w0a = 1.0 / (1.0 - ei);
+            sum_w0_ate += w0a;
+            sum_w0_r0_ate += w0a * r0;
+            let w0t = ei / (1.0 - ei);
+            sum_w0_att += w0t;
+            sum_w0_r0_att += w0t * r0;
+            let w0o = ei;
+            sum_w0_ato += w0o;
+            sum_w0_r0_ato += w0o * r0;
+        }
+    }
+
+    let r_bar = (n_ret as f64) / nf;
+    let p_ret = (n1_ret as f64) / nf;
+    let q_ret = (n0_ret as f64) / nf;
+    let theta_h = sum_h / nf;
+    let tau_reg_ato = sum_h_mdiff / sum_h;
+
+    let need_g1 = matches!(
+        config.estimand,
+        Estimand::Ate | Estimand::Atc | Estimand::Ato
+    );
+    let need_g0 = matches!(
+        config.estimand,
+        Estimand::Ate | Estimand::Att | Estimand::Ato
+    );
+
+    let accum_grads =
+        |start: usize, end: usize, g_b: &mut [f64], g_1: &mut [f64], g_0: &mut [f64]| {
+            g_b.fill(0.0);
+            g_1.fill(0.0);
+            g_0.fill(0.0);
+            for i in start..end {
+                if !retained[i] {
+                    continue;
+                }
+                let ei = e_eff[i];
+                let di = d[i];
+                let r1 = y[i] - m1_hat[i];
+                let r0 = y[i] - m0_hat[i];
+                let (f_beta, f_g1, f_g0) = match config.estimand {
+                    Estimand::Ate => {
+                        if !config.normalize_weights {
+                            let fb = if deriv_active[i] {
+                                let t1 = if di == 1 {
+                                    -((1.0 - ei) / ei) * r1
+                                } else {
+                                    0.0
+                                };
+                                let t0 = if di == 0 {
+                                    -(ei / (1.0 - ei)) * r0
+                                } else {
+                                    0.0
+                                };
+                                (t1 + t0) / r_bar
+                            } else {
+                                0.0
+                            };
+                            let fg1 = (1.0 - if di == 1 { 1.0 / ei } else { 0.0 }) / r_bar;
+                            let fg0 = -(1.0 - if di == 0 { 1.0 / (1.0 - ei) } else { 0.0 }) / r_bar;
+                            (fb, fg1, fg0)
+                        } else {
+                            let bar_w1 = sum_w1_ate / nf;
+                            let bar_w0 = sum_w0_ate / nf;
+                            let r1_bar = sum_w1_r1_ate / sum_w1_ate;
+                            let r0_bar = sum_w0_r0_ate / sum_w0_ate;
+                            let fb = if deriv_active[i] {
+                                let t1 = if di == 1 {
+                                    -((1.0 - ei) / ei) * (r1 - r1_bar) / bar_w1
+                                } else {
+                                    0.0
+                                };
+                                let t0 = if di == 0 {
+                                    -(ei / (1.0 - ei)) * (r0 - r0_bar) / bar_w0
+                                } else {
+                                    0.0
+                                };
+                                t1 + t0
+                            } else {
+                                0.0
+                            };
+                            let fg1 = 1.0 / r_bar - if di == 1 { 1.0 / (ei * bar_w1) } else { 0.0 };
+                            let fg0 = -(1.0 / r_bar
+                                - if di == 0 {
+                                    1.0 / ((1.0 - ei) * bar_w0)
+                                } else {
+                                    0.0
+                                });
+                            (fb, fg1, fg0)
+                        }
+                    }
+                    Estimand::Att => {
+                        if !config.normalize_weights {
+                            let fb = if deriv_active[i] && di == 0 {
+                                -(ei / (1.0 - ei)) * r0 / p_ret
+                            } else {
+                                0.0
+                            };
+                            let fg0 = ((if di == 0 { ei / (1.0 - ei) } else { 0.0 })
+                                - (if di == 1 { 1.0 } else { 0.0 }))
+                                / p_ret;
+                            (fb, 0.0, fg0)
+                        } else {
+                            let bar_w0 = sum_w0_att / nf;
+                            let r0_bar = sum_w0_r0_att / sum_w0_att;
+                            let fb = if deriv_active[i] && di == 0 {
+                                -(ei / (1.0 - ei)) * (r0 - r0_bar) / bar_w0
+                            } else {
+                                0.0
+                            };
+                            let fg0 = (if di == 0 {
+                                (ei / (1.0 - ei)) / bar_w0
+                            } else {
+                                0.0
+                            }) - (if di == 1 { 1.0 / p_ret } else { 0.0 });
+                            (fb, 0.0, fg0)
+                        }
+                    }
+                    Estimand::Atc => {
+                        if !config.normalize_weights {
+                            let fb = if deriv_active[i] && di == 1 {
+                                -((1.0 - ei) / ei) * r1 / q_ret
+                            } else {
+                                0.0
+                            };
+                            let fg1 = ((if di == 0 { 1.0 } else { 0.0 })
+                                - (if di == 1 { (1.0 - ei) / ei } else { 0.0 }))
+                                / q_ret;
+                            (fb, fg1, 0.0)
+                        } else {
+                            let bar_w1 = sum_w1_atc / nf;
+                            let r1_bar = sum_w1_r1_atc / sum_w1_atc;
+                            let fb = if deriv_active[i] && di == 1 {
+                                -((1.0 - ei) / ei) * (r1 - r1_bar) / bar_w1
+                            } else {
+                                0.0
+                            };
+                            let fg1 = (if di == 0 { 1.0 / q_ret } else { 0.0 })
+                                - (if di == 1 {
+                                    ((1.0 - ei) / ei) / bar_w1
+                                } else {
+                                    0.0
+                                });
+                            (fb, fg1, 0.0)
+                        }
+                    }
+                    Estimand::Ato => {
+                        let hi = ei * (1.0 - ei);
+                        let dh_deta = hi * (1.0 - 2.0 * ei);
+                        if !config.normalize_weights {
+                            let fb = if deriv_active[i] {
+                                let base = dh_deta * (m1_hat[i] - m0_hat[i] - tau);
+                                let res_term = if di == 1 { -hi * r1 } else { -hi * r0 };
+                                (base + res_term) / theta_h
+                            } else {
+                                0.0
+                            };
+                            let fg1 = (hi - if di == 1 { 1.0 - ei } else { 0.0 }) / theta_h;
+                            let fg0 = (-hi + if di == 0 { ei } else { 0.0 }) / theta_h;
+                            (fb, fg1, fg0)
+                        } else {
+                            let bar_w1 = sum_w1_ato / nf;
+                            let bar_w0 = sum_w0_ato / nf;
+                            let r1_bar = sum_w1_r1_ato / sum_w1_ato;
+                            let r0_bar = sum_w0_r0_ato / sum_w0_ato;
+                            let fb = if deriv_active[i] {
+                                let base =
+                                    dh_deta * (m1_hat[i] - m0_hat[i] - tau_reg_ato) / theta_h;
+                                let res_term = if di == 1 {
+                                    -hi * (r1 - r1_bar) / bar_w1
+                                } else {
+                                    -hi * (r0 - r0_bar) / bar_w0
+                                };
+                                base + res_term
+                            } else {
+                                0.0
+                            };
+                            let fg1 =
+                                hi / theta_h - if di == 1 { (1.0 - ei) / bar_w1 } else { 0.0 };
+                            let fg0 = -hi / theta_h + if di == 0 { ei / bar_w0 } else { 0.0 };
+                            (fb, fg1, fg0)
+                        }
+                    }
+                };
+                let row = &x_slice[i * p..(i + 1) * p];
+                if f_beta != 0.0 {
+                    if inc_int {
+                        g_b[0] += f_beta;
+                        axpy_unrolled4(&mut g_b[1..k], f_beta, row);
+                    } else {
+                        axpy_unrolled4(g_b, f_beta, row);
+                    }
+                }
+                if need_g1 && f_g1 != 0.0 {
+                    if inc_int {
+                        g_1[0] += f_g1;
+                        axpy_unrolled4(&mut g_1[1..k], f_g1, row);
+                    } else {
+                        axpy_unrolled4(g_1, f_g1, row);
+                    }
+                }
+                if need_g0 && f_g0 != 0.0 {
+                    if inc_int {
+                        g_0[0] += f_g0;
+                        axpy_unrolled4(&mut g_0[1..k], f_g0, row);
+                    } else {
+                        axpy_unrolled4(g_0, f_g0, row);
+                    }
+                }
+            }
+        };
+
+    let n_threads = worker_count(n, 8192);
+    let mut n_g_beta = vec![0.0_f64; k];
+    let mut n_g_gamma1 = vec![0.0_f64; k];
+    let mut n_g_gamma0 = vec![0.0_f64; k];
+    if n_threads == 1 {
+        accum_grads(0, n, &mut n_g_beta, &mut n_g_gamma1, &mut n_g_gamma0);
+    } else {
+        let chunk = n.div_ceil(n_threads);
+        let active_t = n.div_ceil(chunk);
+        let mut t_b = vec![0.0_f64; active_t * k];
+        let mut t_1 = vec![0.0_f64; active_t * k];
+        let mut t_0 = vec![0.0_f64; active_t * k];
+        let f_ref = &accum_grads;
+        thread::scope(|s| {
+            let mut rb = t_b.as_mut_slice();
+            let mut r1 = t_1.as_mut_slice();
+            let mut r0 = t_0.as_mut_slice();
+            for t in 0..active_t {
+                let start = t * chunk;
+                let end = (start + chunk).min(n);
+                let (sb, tb) = rb.split_at_mut(k);
+                let (s1, t1) = r1.split_at_mut(k);
+                let (s0, t0) = r0.split_at_mut(k);
+                rb = tb;
+                r1 = t1;
+                r0 = t0;
+                s.spawn(move || f_ref(start, end, sb, s1, s0));
+            }
+        });
+        n_g_beta.copy_from_slice(&t_b[..k]);
+        n_g_gamma1.copy_from_slice(&t_1[..k]);
+        n_g_gamma0.copy_from_slice(&t_0[..k]);
+        for t in 1..active_t {
+            axpy_unrolled4(&mut n_g_beta, 1.0, &t_b[t * k..(t + 1) * k]);
+            axpy_unrolled4(&mut n_g_gamma1, 1.0, &t_1[t * k..(t + 1) * k]);
+            axpy_unrolled4(&mut n_g_gamma0, 1.0, &t_0[t * k..(t + 1) * k]);
+        }
+    }
+
+    let u_beta = solve_spd_exact(&ps_model.fisher_info, &n_g_beta)
+        .or_else(|_| ps_model.cov_mle.matvec(&n_g_beta))?;
+    let u_g1 = if need_g1 {
+        let info_owned;
+        let info1 = match info1_cached {
+            Some(m) => m,
+            None => {
+                info_owned = ols_arm_information_from_x(data.x(), d, 1, inc_int);
+                &info_owned
+            }
+        };
+        Some(solve_spd_exact(info1, &n_g_gamma1)?)
+    } else {
+        None
+    };
+    let u_g0 = if need_g0 {
+        let info_owned;
+        let info0 = match info0_cached {
+            Some(m) => m,
+            None => {
+                info_owned = ols_arm_information_from_x(data.x(), d, 0, inc_int);
+                &info_owned
+            }
+        };
+        Some(solve_spd_exact(info0, &n_g_gamma0)?)
+    } else {
+        None
+    };
+
+    let ridge_shift_beta = if ps_model.ridge_lambda > 0.0 {
+        let start = if ps_model.include_intercept { 1 } else { 0 };
+        let mut pen_dot = 0.0_f64;
+        for (&c, &u) in ps_model.coefficients[start..k]
+            .iter()
+            .zip(u_beta[start..k].iter())
+        {
+            pen_dot += c * u;
+        }
+        (ps_model.ridge_lambda / nf) * pen_dot
+    } else {
+        0.0
+    };
+
+    let ps_raw = &ps_model.propensity_scores;
+    let ub0 = if inc_int { u_beta[0] } else { 0.0 };
+    let ub_s = if inc_int { &u_beta[1..k] } else { &u_beta[..p] };
+    let u1_opt = u_g1.as_deref();
+    let u0_opt = u_g0.as_deref();
+    let sum_sq_chunk = |start: usize, end: usize| -> f64 {
+        let mut sq = NeumaierAccumulator::new();
+        for i in start..end {
+            let row = &x_slice[i * p..(i + 1) * p];
+            let mut phi_i = eif[i] + ((d[i] as f64) - ps_raw[i]) * (ub0 + dot_unrolled4(row, ub_s))
+                - ridge_shift_beta;
+            if let Some(u1) = u1_opt {
+                if d[i] == 1 {
+                    let u10 = if inc_int { u1[0] } else { 0.0 };
+                    let u1s = if inc_int { &u1[1..k] } else { &u1[..p] };
+                    phi_i += (y[i] - m1_hat[i]) * (u10 + dot_unrolled4(row, u1s));
+                }
+            }
+            if let Some(u0) = u0_opt {
+                if d[i] == 0 {
+                    let u00 = if inc_int { u0[0] } else { 0.0 };
+                    let u0s = if inc_int { &u0[1..k] } else { &u0[..p] };
+                    phi_i += (y[i] - m0_hat[i]) * (u00 + dot_unrolled4(row, u0s));
+                }
+            }
+            sq.add(phi_i * phi_i);
+        }
+        sq.finish()
+    };
+
+    let total_sq = if n_threads == 1 {
+        sum_sq_chunk(0, n)
+    } else {
+        let chunk = n.div_ceil(n_threads);
+        let parts: Vec<f64> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for t in 0..n_threads {
+                let start = t * chunk;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk).min(n);
+                let f_ref = &sum_sq_chunk;
+                handles.push(s.spawn(move || f_ref(start, end)));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.push(v);
+                }
+            }
+            out
+        });
+        let mut acc = NeumaierAccumulator::new();
+        for v in parts {
+            acc.add(v);
+        }
+        acc.finish()
+    };
+
+    let mut var = total_sq / (nf * nf);
+    if config.dof_correction && n > 1 {
+        var *= nf / (nf - 1.0);
+    }
+    Ok(var.max(0.0).sqrt())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_aipw_estimate_fast(
+    data: &ObservationalData,
+    design_out_opt: Option<&Matrix>,
+    info1_cached: Option<&Matrix>,
+    info0_cached: Option<&Matrix>,
     propensity_scores: Vec<f64>,
     ps_model_full: Option<&PropensityModel>,
     outcome_fit: OutcomeModelFit,
@@ -1237,29 +1894,50 @@ fn finalize_aipw_estimate(
     let inference_eif = InferenceSummary::from_estimate_se(tau, se_eif, config.alpha)?;
 
     let (se_m_est, inference_m_est) = if let Some(ps_model) = ps_model_full {
-        let owned_design_ps;
-        let design_ps = if ps_model.include_intercept == config.include_intercept {
-            design_out
+        let se_m = if let Some(design_out) = design_out_opt {
+            let owned_design_ps;
+            let design_ps = if ps_model.include_intercept == config.include_intercept {
+                design_out
+            } else {
+                owned_design_ps = data.design_matrix(ps_model.include_intercept)?;
+                &owned_design_ps
+            };
+            compute_stacked_m_est_se(
+                data,
+                ps_model,
+                design_ps,
+                design_out,
+                e_eff,
+                retained,
+                &resolved.deriv_active,
+                m1,
+                m0,
+                outcome_fit.gamma_treated.as_deref(),
+                outcome_fit.gamma_control.as_deref(),
+                &eif,
+                tau,
+                config,
+            )?
         } else {
-            owned_design_ps = data.design_matrix(ps_model.include_intercept)?;
-            &owned_design_ps
+            compute_stacked_m_est_se_fast(
+                data,
+                ps_model,
+                None,
+                None,
+                info1_cached,
+                info0_cached,
+                e_eff,
+                retained,
+                &resolved.deriv_active,
+                m1,
+                m0,
+                outcome_fit.gamma_treated.as_deref(),
+                outcome_fit.gamma_control.as_deref(),
+                &eif,
+                tau,
+                config,
+            )?
         };
-        let se_m = compute_stacked_m_est_se(
-            data,
-            ps_model,
-            design_ps,
-            design_out,
-            e_eff,
-            retained,
-            &resolved.deriv_active,
-            m1,
-            m0,
-            outcome_fit.gamma_treated.as_deref(),
-            outcome_fit.gamma_control.as_deref(),
-            &eif,
-            tau,
-            config,
-        )?;
         let inf_m = InferenceSummary::from_estimate_se(tau, se_m, config.alpha)?;
         (Some(se_m), Some(inf_m))
     } else {
@@ -1282,4 +1960,29 @@ fn finalize_aipw_estimate(
         cross_fitted,
         n_folds,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_aipw_estimate(
+    data: &ObservationalData,
+    design_out: &Matrix,
+    propensity_scores: Vec<f64>,
+    ps_model_full: Option<&PropensityModel>,
+    outcome_fit: OutcomeModelFit,
+    cross_fitted: bool,
+    n_folds: Option<usize>,
+    config: &AipwConfig,
+) -> Result<AipwEstimate> {
+    finalize_aipw_estimate_fast(
+        data,
+        Some(design_out),
+        None,
+        None,
+        propensity_scores,
+        ps_model_full,
+        outcome_fit,
+        cross_fitted,
+        n_folds,
+        config,
+    )
 }

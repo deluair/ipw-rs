@@ -7,7 +7,7 @@
 //! and inverse quantiles), tie-exact ROC AUC, and Kish ESS.
 
 use crate::error::{IpwError, Result};
-use crate::linalg::neumaier_sum;
+use crate::linalg::{f64_to_sortable_u64, radix_sort_u64_pairs, NeumaierAccumulator};
 
 /// Standard Wald inference summary for a scalar causal parameter or regression coefficient.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -857,7 +857,7 @@ pub fn roc_auc(d: &[u8], scores: &[f64]) -> Result<f64> {
             context: "stats::roc_auc".to_string(),
         });
     }
-    let mut pairs = Vec::with_capacity(n);
+    let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(n);
     let mut n1 = 0usize;
     for i in 0..n {
         let di = d[i];
@@ -876,7 +876,7 @@ pub fn roc_auc(d: &[u8], scores: &[f64]) -> Result<f64> {
         if di == 1 {
             n1 += 1;
         }
-        pairs.push((s, di));
+        pairs.push((f64_to_sortable_u64(s), di as u64));
     }
     let n0 = n - n1;
     if n1 == 0 || n0 == 0 {
@@ -885,9 +885,10 @@ pub fn roc_auc(d: &[u8], scores: &[f64]) -> Result<f64> {
         });
     }
 
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut radix_scratch = Vec::new();
+    radix_sort_u64_pairs(&mut pairs, &mut radix_scratch);
 
-    let mut treated_ranks = Vec::with_capacity(n1);
+    let mut rank_acc = NeumaierAccumulator::new();
     let mut i = 0usize;
     while i < n {
         let val = pairs[i].0;
@@ -897,15 +898,19 @@ pub fn roc_auc(d: &[u8], scores: &[f64]) -> Result<f64> {
         }
         // 1-based mid-rank for tie group [i, j).
         let mid_rank = 0.5 * ((i + 1) as f64 + j as f64);
+        let mut n1_group = 0usize;
         for &(_, di) in &pairs[i..j] {
             if di == 1 {
-                treated_ranks.push(mid_rank);
+                n1_group += 1;
             }
+        }
+        if n1_group > 0 {
+            rank_acc.add((n1_group as f64) * mid_rank);
         }
         i = j;
     }
 
-    let sum_ranks = neumaier_sum(&treated_ranks);
+    let sum_ranks = rank_acc.finish();
     let n1f = n1 as f64;
     let n0f = n0 as f64;
     let auc = (sum_ranks - 0.5 * n1f * (n1f + 1.0)) / (n1f * n0f);

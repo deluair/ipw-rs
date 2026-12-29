@@ -1,7 +1,9 @@
 //! Core observational data structures and target causal estimand definitions.
 
+use std::thread;
+
 use crate::error::{IpwError, Result};
-use crate::linalg::Matrix;
+use crate::linalg::{worker_count, Matrix};
 
 /// Target causal estimand in the weighted average treatment effect (WATE) class.
 ///
@@ -239,11 +241,35 @@ impl ObservationalData {
         let n = self.n_obs();
         let p = self.n_features();
         let k = p + 1;
-        let mut data = Vec::with_capacity(n * k);
-        for i in 0..n {
-            data.push(1.0);
-            let row = self.x.row(i)?;
-            data.extend_from_slice(row);
+        let x_src = self.x.as_slice();
+        let mut data = vec![0.0_f64; n * k];
+        let n_threads = worker_count(n, 8192);
+        if n_threads == 1 {
+            for i in 0..n {
+                let dst = &mut data[i * k..(i + 1) * k];
+                dst[0] = 1.0;
+                dst[1..k].copy_from_slice(&x_src[i * p..(i + 1) * p]);
+            }
+        } else {
+            let chunk = n.div_ceil(n_threads);
+            thread::scope(|s| {
+                let mut rest = data.as_mut_slice();
+                let mut start = 0usize;
+                while start < n && !rest.is_empty() {
+                    let take = chunk.min(n - start);
+                    let (dst_slab, tail) = rest.split_at_mut(take * k);
+                    rest = tail;
+                    let src_slab = &x_src[start * p..(start + take) * p];
+                    s.spawn(move || {
+                        for r in 0..take {
+                            let dst = &mut dst_slab[r * k..(r + 1) * k];
+                            dst[0] = 1.0;
+                            dst[1..k].copy_from_slice(&src_slab[r * p..(r + 1) * p]);
+                        }
+                    });
+                    start += take;
+                }
+            });
         }
         Matrix::from_vec(n, k, data)
     }
@@ -325,29 +351,34 @@ impl ObservationalData {
         })
     }
 
-    /// Construct a dataset sharing validated `(y, x, feature_names, base_weights)` with a new binary treatment vector `d_new`.
-    pub(crate) fn with_replaced_treatment(&self, d_new: Vec<u8>) -> Result<Self> {
-        let n = self.n_obs();
-        if d_new.len() != n {
-            return Err(IpwError::DimensionMismatch {
-                expected: n,
-                actual: d_new.len(),
-                context: "ObservationalData::with_replaced_treatment".to_string(),
-            });
+    /// Refill a pre-allocated `dst` [`ObservationalData`] of identical `(n_obs, n_features)`
+    /// shape in-place from `indices` with zero heap allocations (used inside bootstrap loops).
+    pub(crate) fn fill_subset_into(&self, indices: &[usize], dst: &mut Self) -> Result<()> {
+        let n_sub = indices.len();
+        let p = self.n_features();
+        if dst.y.len() != n_sub || dst.x.nrows() != n_sub || dst.x.ncols() != p {
+            *dst = self.subset_trusted(indices)?;
+            return Ok(());
         }
+        let x_src = self.x.as_slice();
+        let x_dst = dst.x.as_mut_slice();
         let mut n_treated = 0usize;
-        for (i, &di) in d_new.iter().enumerate() {
-            match di {
-                0 => {}
-                1 => n_treated += 1,
-                other => {
-                    return Err(IpwError::InvalidTreatment {
-                        detail: format!("entry {i} has non-binary value {other}; expected 0 or 1"),
-                    });
-                }
+        for (pos, &idx) in indices.iter().enumerate() {
+            dst.y[pos] = self.y[idx];
+            let di = self.d[idx];
+            if di == 1 {
+                n_treated += 1;
+            }
+            dst.d[pos] = di;
+            x_dst[pos * p..(pos + 1) * p].copy_from_slice(&x_src[idx * p..(idx + 1) * p]);
+        }
+        if let (Some(src_w), Some(dst_w)) = (self.base_weights.as_ref(), dst.base_weights.as_mut())
+        {
+            for (pos, &idx) in indices.iter().enumerate() {
+                dst_w[pos] = src_w[idx];
             }
         }
-        let n_control = n - n_treated;
+        let n_control = n_sub - n_treated;
         if n_treated < 2 || n_control < 2 {
             return Err(IpwError::InvalidTreatment {
                 detail: format!(
@@ -355,14 +386,15 @@ impl ObservationalData {
                 ),
             });
         }
-        Ok(Self {
-            y: self.y.clone(),
-            d: d_new,
-            x: self.x.clone(),
-            feature_names: self.feature_names.clone(),
-            base_weights: self.base_weights.clone(),
-            n_treated,
-            n_control,
-        })
+        dst.n_treated = n_treated;
+        dst.n_control = n_control;
+        Ok(())
+    }
+
+    /// Copy `src_d` into this dataset's treatment buffer and return `&mut [u8]` for in-place
+    /// Fisher-Yates permutation with zero heap allocations (preserves `n_treated` and `n_control`).
+    pub(crate) fn reset_treatment_for_permutation(&mut self, src_d: &[u8]) -> &mut [u8] {
+        self.d.copy_from_slice(src_d);
+        &mut self.d
     }
 }

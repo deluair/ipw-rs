@@ -13,7 +13,7 @@ use crate::data::ObservationalData;
 use crate::ebal::{estimate_entropy_balance, EntropyBalanceConfig};
 use crate::error::{IpwError, Result};
 use crate::ipw::{estimate_ipw, IpwConfig};
-use crate::linalg::{neumaier_sum, welford_mean_var, worker_count};
+use crate::linalg::{welford_mean_var, worker_count, NeumaierAccumulator};
 use crate::rng::Xoshiro256StarStar;
 use crate::stats::InferenceSummary;
 
@@ -111,15 +111,13 @@ pub fn cluster_se_from_influence(
         });
     }
 
-    let sq_terms: Vec<f64> = cluster_sums
-        .values()
-        .map(|&(s, c)| {
-            let v = s + c;
-            v * v
-        })
-        .collect();
+    let mut sq_acc = NeumaierAccumulator::new();
+    for &(s, c) in cluster_sums.values() {
+        let v = s + c;
+        sq_acc.add(v * v);
+    }
     let nf = n as f64;
-    let mut var = neumaier_sum(&sq_terms) / (nf * nf);
+    let mut var = sq_acc.finish() / (nf * nf);
     if small_sample_correction {
         var *= (g as f64) / ((g - 1) as f64);
     }
@@ -331,6 +329,51 @@ pub fn multiplier_bootstrap_influence(
     summarize_bootstrap_draws(estimate, draws, n_boot, alpha)
 }
 
+/// Pre-allocated per-thread scratch workspace eliminating per-replicate `ObservationalData`
+/// heap allocations inside stratified bootstrap loops.
+struct BootstrapScratch {
+    idx_buf: Vec<usize>,
+    sub_data: Option<ObservationalData>,
+}
+
+impl BootstrapScratch {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            idx_buf: Vec::with_capacity(n),
+            sub_data: None,
+        }
+    }
+
+    fn resample<'a>(&'a mut self, data: &ObservationalData) -> Result<&'a ObservationalData> {
+        match self.sub_data.as_mut() {
+            Some(sub) => {
+                data.fill_subset_into(&self.idx_buf, sub)?;
+            }
+            None => {
+                self.sub_data = Some(data.subset_trusted(&self.idx_buf)?);
+            }
+        }
+        // Guaranteed `Some` immediately above.
+        self.sub_data.as_ref().ok_or_else(|| IpwError::EmptyInput {
+            context: "inference::BootstrapScratch".to_string(),
+        })
+    }
+}
+
+/// Pre-allocated per-thread scratch workspace eliminating per-replicate data clones
+/// inside Fisher randomization / permutation Monte Carlo loops.
+struct PermutationScratch {
+    perm_data: ObservationalData,
+}
+
+impl PermutationScratch {
+    fn from_data(data: &ObservationalData) -> Self {
+        Self {
+            perm_data: data.clone(),
+        }
+    }
+}
+
 fn fill_stratified_resample_indices(
     treated_idx: &[usize],
     control_idx: &[usize],
@@ -380,14 +423,19 @@ where
     let n_threads = worker_count(n_boot, 4);
     let draws: Vec<f64> = if n_threads == 1 {
         let mut out = Vec::with_capacity(n_boot);
-        let mut idx_buf = Vec::with_capacity(n);
+        let mut scratch = BootstrapScratch::with_capacity(n);
         for b in 0..n_boot {
             let mut rng = Xoshiro256StarStar::seed_from_u64(
                 seed.wrapping_add((b as u64).wrapping_mul(GOLDEN_GAMMA)),
             );
-            fill_stratified_resample_indices(&treated_idx, &control_idx, &mut rng, &mut idx_buf);
-            if let Ok(sub) = data.subset_trusted(&idx_buf) {
-                if let Ok(val) = eval_fn(&sub) {
+            fill_stratified_resample_indices(
+                &treated_idx,
+                &control_idx,
+                &mut rng,
+                &mut scratch.idx_buf,
+            );
+            if let Ok(sub) = scratch.resample(data) {
+                if let Ok(val) = eval_fn(sub) {
                     if val.is_finite() {
                         out.push(val);
                     }
@@ -410,14 +458,19 @@ where
                 let eval_ref = &eval_fn;
                 handles.push(s.spawn(move || {
                     let mut part = Vec::with_capacity(end - start);
-                    let mut idx_buf = Vec::with_capacity(n);
+                    let mut scratch = BootstrapScratch::with_capacity(n);
                     for b in start..end {
                         let mut rng = Xoshiro256StarStar::seed_from_u64(
                             seed.wrapping_add((b as u64).wrapping_mul(GOLDEN_GAMMA)),
                         );
-                        fill_stratified_resample_indices(t_ref, c_ref, &mut rng, &mut idx_buf);
-                        if let Ok(sub) = data.subset_trusted(&idx_buf) {
-                            if let Ok(val) = eval_ref(&sub) {
+                        fill_stratified_resample_indices(
+                            t_ref,
+                            c_ref,
+                            &mut rng,
+                            &mut scratch.idx_buf,
+                        );
+                        if let Ok(sub) = scratch.resample(data) {
+                            if let Ok(val) = eval_ref(sub) {
                                 if val.is_finite() {
                                     part.push(val);
                                 }
@@ -550,17 +603,16 @@ where
     let n_threads = worker_count(n_permutations, 4);
     let null_draws: Vec<f64> = if n_threads == 1 {
         let mut out = Vec::with_capacity(n_permutations);
+        let mut scratch = PermutationScratch::from_data(data);
         for b in 0..n_permutations {
             let mut rng = Xoshiro256StarStar::seed_from_u64(
                 seed.wrapping_add((b as u64).wrapping_mul(GOLDEN_GAMMA)),
             );
-            let mut d_perm = d_orig.to_vec();
-            rng.shuffle(&mut d_perm);
-            if let Ok(perm_obs) = data.with_replaced_treatment(d_perm) {
-                if let Ok(val) = eval_fn(&perm_obs) {
-                    if val.is_finite() {
-                        out.push(val);
-                    }
+            let d_buf = scratch.perm_data.reset_treatment_for_permutation(d_orig);
+            rng.shuffle(d_buf);
+            if let Ok(val) = eval_fn(&scratch.perm_data) {
+                if val.is_finite() {
+                    out.push(val);
                 }
             }
         }
@@ -578,17 +630,16 @@ where
                 let eval_ref = &eval_fn;
                 handles.push(s.spawn(move || {
                     let mut part = Vec::with_capacity(end - start);
+                    let mut scratch = PermutationScratch::from_data(data);
                     for b in start..end {
                         let mut rng = Xoshiro256StarStar::seed_from_u64(
                             seed.wrapping_add((b as u64).wrapping_mul(GOLDEN_GAMMA)),
                         );
-                        let mut d_perm = d_orig.to_vec();
-                        rng.shuffle(&mut d_perm);
-                        if let Ok(perm_obs) = data.with_replaced_treatment(d_perm) {
-                            if let Ok(val) = eval_ref(&perm_obs) {
-                                if val.is_finite() {
-                                    part.push(val);
-                                }
+                        let d_buf = scratch.perm_data.reset_treatment_for_permutation(d_orig);
+                        rng.shuffle(d_buf);
+                        if let Ok(val) = eval_ref(&scratch.perm_data) {
+                            if val.is_finite() {
+                                part.push(val);
                             }
                         }
                     }

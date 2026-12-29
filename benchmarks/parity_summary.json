@@ -22,28 +22,28 @@
         "group_max_abs": {
           "aipw": 2.2737367544323206e-13,
           "balance": 4.547473508864641e-13,
-          "entropy_balancing": 2.2737367544323206e-13,
+          "entropy_balancing": 1.1368683772161603e-13,
           "ipw": 2.2737367544323206e-13,
           "matching": 1.4210854715202004e-14,
-          "propensity_mle": 3.9968028886505635e-15
+          "propensity_mle": 5.329070518200751e-15
         },
         "group_max_rel": {
-          "aipw": 1.3410925842878602e-15,
+          "aipw": 5.766698112437765e-15,
           "balance": 2.1871393585115584e-14,
-          "entropy_balancing": 6.175615574477433e-16,
+          "entropy_balancing": 7.008282842946301e-16,
           "ipw": 3.881524351870308e-16,
           "matching": 1.5065156521251927e-15,
-          "propensity_mle": 1.9953032875964447e-15
+          "propensity_mle": 2.4868558775643812e-15
         },
         "failures": []
       },
-      "rust_wall_ms": 135.05301100667566,
-      "python_wall_ms": 2597.3732610000297,
+      "rust_wall_ms": 98.5218400019221,
+      "python_wall_ms": 2352.047754015075,
       "rust_peak_rss_mb": 14.875,
-      "python_peak_rss_mb": 236.890625,
-      "rust_elapsed_ms": 131.35735100000002,
-      "python_elapsed_ms": 507.3204319924116,
-      "speedup_compute": 3.8621396376394004
+      "python_peak_rss_mb": 236.30859375,
+      "rust_elapsed_ms": 93.2645,
+      "python_elapsed_ms": 720.4544349806383,
+      "speedup_compute": 7.724851738664104
     },
     "scale": {
       "dataset": "scale",
@@ -56,7 +56,7 @@
         "fields_checked": 15,
         "n_failures": 0,
         "max_abs_diff": 8.881784197001252e-16,
-        "max_rel_diff": 8.5023146629936765e-16,
+        "max_rel_diff": 7.77148926197254e-16,
         "worst_abs_field": "key_estimates.ebal_ate",
         "worst_abs_rust": 2.503652545081046,
         "worst_abs_python": 2.503652545081045,
@@ -65,40 +65,40 @@
           "key_estimates": 8.881784197001252e-16
         },
         "group_max_rel": {
-          "key_estimates": 8.5023146629936765e-16
+          "key_estimates": 7.77148926197254e-16
         },
         "failures": []
       },
-      "rust_wall_ms": 1519.1471189900767,
-      "python_wall_ms": 8220.723579986952,
-      "rust_peak_rss_mb": 214.3828125,
-      "python_peak_rss_mb": 379.23046875,
-      "rust_median_compute_ms": 299.651901,
-      "python_median_compute_ms": 1651.9151190004777,
-      "speedup_compute": 5.512780374453482,
-      "rust_median_e2e_ms": 369.852513,
-      "python_median_e2e_ms": 1726.1928129883017,
-      "speedup_e2e": 4.667246408538805,
+      "rust_wall_ms": 3805.4563570185564,
+      "python_wall_ms": 23824.714163987665,
+      "rust_peak_rss_mb": 198.1328125,
+      "python_peak_rss_mb": 410.58984375,
+      "rust_median_compute_ms": 448.74382299999996,
+      "python_median_compute_ms": 5275.649657007307,
+      "speedup_compute": 11.756484182306632,
+      "rust_median_e2e_ms": 548.396108,
+      "python_median_e2e_ms": 5365.246000990737,
+      "speedup_e2e": 9.783523119005682,
       "rust_stage_medians_ms": {
-        "aipw_ms": 52.482293,
-        "balance_ms": 46.292958,
-        "ebal_ms": 89.553944,
-        "ipw_ms": 19.645046999999998,
-        "load_ms": 71.717745,
-        "matching_ms": 56.292617,
-        "ps_mle_ms": 32.258395
+        "aipw_ms": 68.748486,
+        "balance_ms": 46.705709,
+        "ebal_ms": 142.388974,
+        "ipw_ms": 31.991865,
+        "load_ms": 117.459712,
+        "matching_ms": 54.488763000000006,
+        "ps_mle_ms": 105.560379
       },
       "python_stage_medians_ms": {
-        "load_ms": 74.27464801003225,
-        "ps_mle_ms": 186.6216250055004,
-        "ipw_ms": 28.62859799643047,
-        "aipw_ms": 154.20577599434182,
-        "ebal_ms": 281.06755198678,
-        "matching_ms": 160.17130299587734,
-        "balance_ms": 838.8102000171784
+        "load_ms": 83.18709398736246,
+        "ps_mle_ms": 641.3873929996043,
+        "ipw_ms": 93.1245950050652,
+        "aipw_ms": 552.3501259740442,
+        "ebal_ms": 1080.7183410215657,
+        "matching_ms": 430.97988999215886,
+        "balance_ms": 2696.013855980709
       },
-      "rust_cold_end_to_end_ms": 406.92086900000004,
-      "python_cold_end_to_end_ms": 1737.3597270052414
+      "rust_cold_end_to_end_ms": 288.751486,
+      "python_cold_end_to_end_ms": 5005.410471989308
     },
     "real_cms_hrrp": {
       "dataset": "real_cms_hrrp",
@@ -110,37 +110,37 @@
         "tolerance": 1e-09,
         "fields_checked": 1068,
         "n_failures": 0,
-        "max_abs_diff": 6.159694976304309e-11,
-        "max_rel_diff": 3.918366840324013e-12,
+        "max_abs_diff": 6.16751094639767e-11,
+        "max_rel_diff": 1.728894805097525e-12,
         "worst_abs_field": "entropy_balancing.att_m2.control_dual.dual_multipliers[3]",
-        "worst_abs_rust": 43.2593736349063,
+        "worst_abs_rust": 43.25937363490622,
         "worst_abs_python": 43.25937363496789,
-        "worst_rel_field": "propensity_mle.parameters[0].se_hc0",
+        "worst_rel_field": "entropy_balancing.ate_m1.inference_m_est.z_stat",
         "group_max_abs": {
-          "aipw": 1.4097167877480388e-11,
-          "balance": 3.163336259603966e-11,
-          "entropy_balancing": 6.159694976304309e-11,
-          "ipw": 1.4097167877480388e-11,
-          "matching": 2.071676163950542e-13,
-          "propensity_mle": 4.9531934109836584e-11
+          "aipw": 5.4569682106375694e-12,
+          "balance": 3.1661784305470064e-11,
+          "entropy_balancing": 6.16751094639767e-11,
+          "ipw": 5.4569682106375694e-12,
+          "matching": 1.5565326805244695e-13,
+          "propensity_mle": 2.4371615836571436e-12
         },
         "group_max_rel": {
-          "aipw": 9.646727860967985e-13,
-          "balance": 1.3191646949539014e-13,
-          "entropy_balancing": 3.4577549157255305e-12,
-          "ipw": 1.9429458042452552e-12,
-          "matching": 1.1448940647576173e-13,
-          "propensity_mle": 3.918366840324013e-12
+          "aipw": 7.220890552162018e-13,
+          "balance": 1.320349928282701e-13,
+          "entropy_balancing": 1.728894805097525e-12,
+          "ipw": 2.2659651932599445e-13,
+          "matching": 1.0827454793765288e-13,
+          "propensity_mle": 1.3981383104813696e-13
         },
         "failures": []
       },
-      "rust_wall_ms": 103.68898301385343,
-      "python_wall_ms": 5033.469379006419,
-      "rust_peak_rss_mb": 17.109375,
-      "python_peak_rss_mb": 586.87109375,
-      "rust_elapsed_ms": 99.87427,
-      "python_elapsed_ms": 3724.000194983091,
-      "speedup_compute": 37.28688274750936
+      "rust_wall_ms": 153.82288198452443,
+      "python_wall_ms": 5420.529477007221,
+      "rust_peak_rss_mb": 15.25,
+      "python_peak_rss_mb": 586.90234375,
+      "rust_elapsed_ms": 149.84689,
+      "python_elapsed_ms": 3915.460110991262,
+      "speedup_compute": 26.12973890209708
     },
     "real_cdc_places_usaleep": {
       "dataset": "real_cdc_places_usaleep",
@@ -152,37 +152,37 @@
         "tolerance": 1e-09,
         "fields_checked": 1212,
         "n_failures": 0,
-        "max_abs_diff": 5.115907697472721e-13,
-        "max_rel_diff": 2.1328904418890037e-13,
-        "worst_abs_field": "entropy_balancing.ate_m1.ess_treated",
-        "worst_abs_rust": 330.7016373330684,
-        "worst_abs_python": 330.7016373330679,
+        "max_abs_diff": 1.4921397450962104e-12,
+        "max_rel_diff": 2.1352909938776234e-13,
+        "worst_abs_field": "aipw.ate.gamma_control[0]",
+        "worst_abs_rust": 74.98110477020813,
+        "worst_abs_python": 74.98110477020963,
         "worst_rel_field": "propensity_mle.parameters[0].se_hc0",
         "group_max_abs": {
-          "aipw": 3.694822225952521e-13,
-          "balance": 3.979039320256561e-13,
-          "entropy_balancing": 5.115907697472721e-13,
-          "ipw": 3.694822225952521e-13,
-          "matching": 2.145505995088115e-14,
-          "propensity_mle": 3.9457326295178063e-13
+          "aipw": 1.4921397450962104e-12,
+          "balance": 2.2737367544323206e-13,
+          "entropy_balancing": 5.684341886080801e-13,
+          "ipw": 5.684341886080802e-14,
+          "matching": 3.042011087472929e-14,
+          "propensity_mle": 3.950173521616307e-13
         },
         "group_max_rel": {
-          "aipw": 3.441691376337985e-14,
+          "aipw": 1.5476508963274682e-13,
           "balance": 7.438494264988549e-15,
-          "entropy_balancing": 1.142419492339286e-13,
-          "ipw": 3.4278047160752774e-14,
-          "matching": 2.145505995088115e-14,
-          "propensity_mle": 2.1328904418890037e-13
+          "entropy_balancing": 7.028445991358825e-14,
+          "ipw": 1.4099832412739488e-14,
+          "matching": 3.042011087472929e-14,
+          "propensity_mle": 2.1352909938776234e-13
         },
         "failures": []
       },
-      "rust_wall_ms": 24.635753012262285,
-      "python_wall_ms": 1705.4704269976355,
-      "rust_peak_rss_mb": 15.125,
-      "python_peak_rss_mb": 222.171875,
-      "rust_elapsed_ms": 22.706151000000002,
-      "python_elapsed_ms": 399.23701298539527,
-      "speedup_compute": 17.582769223431804
+      "rust_wall_ms": 18.537534022470936,
+      "python_wall_ms": 1838.0971849837806,
+      "rust_peak_rss_mb": 15.25,
+      "python_peak_rss_mb": 221.4921875,
+      "rust_elapsed_ms": 16.384262,
+      "python_elapsed_ms": 390.55647698114626,
+      "speedup_compute": 23.837294409790704
     }
   },
   "all_pass": true

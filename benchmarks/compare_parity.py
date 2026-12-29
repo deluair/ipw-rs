@@ -43,6 +43,8 @@ IGNORED_KEYS = {
     "median_end_to_end_ms",
     "median_compute_ms",
     "median_ms",
+    "scale_ms_median",
+    "threads_scaling",
     "stage_medians_ms",
     "timings_ms",
     "peak_rss_mb",

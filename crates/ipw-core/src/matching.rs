@@ -7,9 +7,9 @@ use std::thread;
 use crate::data::{Estimand, ObservationalData};
 use crate::error::{IpwError, Result};
 use crate::linalg::{
-    axpy_unrolled4, cholesky_decompose, dot, dot_unrolled4, forward_substitute_into, qr_ols,
-    sample_covariance, solve_spd_exact, sq_dist_unrolled4, worker_count, Matrix,
-    NeumaierAccumulator,
+    axpy_unrolled4, cholesky_decompose, dot, dot_unrolled4, f64_to_sortable_u64,
+    forward_substitute_into, qr_ols_indexed, radix_sort_u64_pairs, sample_covariance,
+    solve_spd_exact, sq_dist_unrolled4, worker_count, NeumaierAccumulator,
 };
 use crate::propensity::{fit_propensity_logistic, LogisticConfig, PropensityModel};
 use crate::stats::InferenceSummary;
@@ -179,9 +179,98 @@ struct SortedIndex1D {
 
 impl SortedIndex1D {
     fn build(values: &[f64], indices: &[usize]) -> Self {
-        let mut entries: Vec<(f64, usize)> = indices.iter().map(|&i| (values[i], i)).collect();
-        entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Stable 11-bit LSD radix sort preserves ascending orig_idx tie order whenever
+        // `indices` is sorted ascending (true for treated_idx / control_idx).
+        let mut pairs: Vec<(u64, u64)> = indices
+            .iter()
+            .map(|&i| (f64_to_sortable_u64(values[i]), i as u64))
+            .collect();
+        let mut scratch = Vec::new();
+        radix_sort_u64_pairs(&mut pairs, &mut scratch);
+        let entries: Vec<(f64, usize)> = pairs
+            .into_iter()
+            .map(|(_, idx_u64)| {
+                let idx = idx_u64 as usize;
+                (values[idx], idx)
+            })
+            .collect();
         Self { entries }
+    }
+
+    /// Linear-scan exact self-query at sorted position `pos` (zero binary search).
+    fn query_sorted_pos_into(
+        &self,
+        pos: usize,
+        k: usize,
+        tie_tol: f64,
+        out: &mut Vec<(f64, usize)>,
+    ) {
+        out.clear();
+        let m = self.entries.len();
+        let (target, exclude_idx) = self.entries[pos];
+        let mut left = pos;
+        let mut right = pos + 1;
+
+        while out.len() < k {
+            match (left > 0, right < m) {
+                (true, true) => {
+                    let (vl, il) = self.entries[left - 1];
+                    let (vr, ir) = self.entries[right];
+                    let dl = (target - vl).abs();
+                    let dr = (vr - target).abs();
+                    if dl <= dr {
+                        left -= 1;
+                        out.push((dl, il));
+                    } else {
+                        right += 1;
+                        out.push((dr, ir));
+                    }
+                }
+                (true, false) => {
+                    left -= 1;
+                    let (vl, il) = self.entries[left];
+                    out.push(((target - vl).abs(), il));
+                }
+                (false, true) => {
+                    let (vr, ir) = self.entries[right];
+                    right += 1;
+                    out.push(((vr - target).abs(), ir));
+                }
+                (false, false) => break,
+            }
+        }
+        let _ = exclude_idx;
+        if out.len() < k {
+            return;
+        }
+        let d_k = out[k - 1].0;
+        let thresh = d_k + tie_tol * d_k.max(1.0);
+        let mut had_extra = false;
+        while left > 0 {
+            let (vl, il) = self.entries[left - 1];
+            let dl = (target - vl).abs();
+            if dl <= thresh {
+                left -= 1;
+                out.push((dl, il));
+                had_extra = true;
+            } else {
+                break;
+            }
+        }
+        while right < m {
+            let (vr, ir) = self.entries[right];
+            let dr = (vr - target).abs();
+            if dr <= thresh {
+                right += 1;
+                out.push((dr, ir));
+                had_extra = true;
+            } else {
+                break;
+            }
+        }
+        if had_extra {
+            out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
     }
 
     fn query_into(
@@ -219,7 +308,7 @@ impl SortedIndex1D {
             None
         };
 
-        // Gather the k closest candidates.
+        // Gather the k closest candidates (already in non-decreasing distance order).
         while out.len() < k {
             match (next_left(left), next_right(right)) {
                 (Some((nl, dl, il)), Some((nr, dr, ir))) => {
@@ -248,12 +337,14 @@ impl SortedIndex1D {
         }
         let d_k = out[k - 1].0;
         let thresh = d_k + tie_tol * d_k.max(1.0);
+        let mut had_extra = false;
 
         // Expand both sides to capture all ties within thresh.
         while let Some((nl, dl, il)) = next_left(left) {
             if dl <= thresh {
                 left = nl;
                 out.push((dl, il));
+                had_extra = true;
             } else {
                 break;
             }
@@ -262,12 +353,15 @@ impl SortedIndex1D {
             if dr <= thresh {
                 right = nr;
                 out.push((dr, ir));
+                had_extra = true;
             } else {
                 break;
             }
         }
 
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if had_extra {
+            out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
     }
 }
 
@@ -639,6 +733,138 @@ impl<'a> SearchIndex<'a> {
         tie_tol: f64,
     ) -> FlatMatches {
         let n_q = query_indices.len();
+        // Fast O(N) sequential streaming self-query for 1D sorted indices (zero binary searches).
+        if exclude_self {
+            if let Self::Scalar1D { index, .. } = self {
+                if n_q == index.entries.len() {
+                    let n_threads = worker_count(n_q, 2048);
+                    let mut tmp_ws = KnnWorkspace::with_capacity(k);
+                    if n_threads == 1 {
+                        let mut lens = vec![0usize; n_q];
+                        let mut sorted_pairs = Vec::with_capacity(n_q * k);
+                        let mut sorted_starts = vec![0usize; n_q];
+                        let mut unit_to_pos = vec![usize::MAX; n_q];
+                        // Map orig_idx using direct lookup when small, else binary/hash-free pair sort.
+                        let _ = &mut unit_to_pos;
+                        for (s_pos, &(_, _orig)) in index.entries.iter().enumerate() {
+                            sorted_starts[s_pos] = sorted_pairs.len();
+                            index.query_sorted_pos_into(s_pos, k, tie_tol, &mut tmp_ws.collected);
+                            lens[s_pos] = tmp_ws.collected.len();
+                            sorted_pairs.extend_from_slice(&tmp_ws.collected);
+                        }
+                        // Build mapping orig_idx -> s_pos via radix sort on (orig_idx, s_pos).
+                        let mut map_pairs: Vec<(u64, u64)> = index
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .map(|(s_pos, &(_, orig))| (orig as u64, s_pos as u64))
+                            .collect();
+                        let mut r_scratch = Vec::new();
+                        radix_sort_u64_pairs(&mut map_pairs, &mut r_scratch);
+                        let mut offsets = Vec::with_capacity(n_q + 1);
+                        let mut pairs = Vec::with_capacity(sorted_pairs.len());
+                        offsets.push(0);
+                        // Since query_indices is strictly ascending (treated_idx / control_idx),
+                        // verify directly and remap in O(N).
+                        let mut ordered = true;
+                        for i in 0..n_q {
+                            if map_pairs[i].0 as usize != query_indices[i] {
+                                ordered = false;
+                                break;
+                            }
+                        }
+                        if ordered {
+                            for &(_, s_pos_u64) in &map_pairs {
+                                let sp = s_pos_u64 as usize;
+                                let st = sorted_starts[sp];
+                                let ln = lens[sp];
+                                pairs.extend_from_slice(&sorted_pairs[st..st + ln]);
+                                offsets.push(pairs.len());
+                            }
+                            return FlatMatches { offsets, pairs };
+                        }
+                    } else {
+                        type BatchPart = (Vec<usize>, Vec<(f64, usize)>);
+                        let chunk_sz = n_q.div_ceil(n_threads);
+                        let parts: Vec<BatchPart> = thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for t in 0..n_threads {
+                                let start = t * chunk_sz;
+                                if start >= n_q {
+                                    break;
+                                }
+                                let end = (start + chunk_sz).min(n_q);
+                                handles.push(s.spawn(move || {
+                                    let mut ws = KnnWorkspace::with_capacity(k);
+                                    let mut local_lens = Vec::with_capacity(end - start);
+                                    let mut local_pairs = Vec::with_capacity((end - start) * k);
+                                    for s_pos in start..end {
+                                        index.query_sorted_pos_into(
+                                            s_pos,
+                                            k,
+                                            tie_tol,
+                                            &mut ws.collected,
+                                        );
+                                        local_lens.push(ws.collected.len());
+                                        local_pairs.extend_from_slice(&ws.collected);
+                                    }
+                                    (local_lens, local_pairs)
+                                }));
+                            }
+                            let mut out = Vec::with_capacity(handles.len());
+                            for h in handles {
+                                if let Ok(p) = h.join() {
+                                    out.push(p);
+                                }
+                            }
+                            out
+                        });
+                        let total_pairs: usize = parts.iter().map(|(_, p)| p.len()).sum();
+                        let mut sorted_starts = Vec::with_capacity(n_q);
+                        let mut sorted_lens = Vec::with_capacity(n_q);
+                        let mut sorted_pairs = Vec::with_capacity(total_pairs);
+                        for (ll, lp) in parts {
+                            let mut cur = sorted_pairs.len();
+                            sorted_pairs.extend_from_slice(&lp);
+                            for ln in ll {
+                                sorted_starts.push(cur);
+                                sorted_lens.push(ln);
+                                cur += ln;
+                            }
+                        }
+                        let mut map_pairs: Vec<(u64, u64)> = index
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .map(|(s_pos, &(_, orig))| (orig as u64, s_pos as u64))
+                            .collect();
+                        let mut r_scratch = Vec::new();
+                        radix_sort_u64_pairs(&mut map_pairs, &mut r_scratch);
+                        let mut ordered = true;
+                        for i in 0..n_q {
+                            if map_pairs[i].0 as usize != query_indices[i] {
+                                ordered = false;
+                                break;
+                            }
+                        }
+                        if ordered {
+                            let mut offsets = Vec::with_capacity(n_q + 1);
+                            let mut pairs = Vec::with_capacity(total_pairs);
+                            offsets.push(0);
+                            for &(_, s_pos_u64) in &map_pairs {
+                                let sp = s_pos_u64 as usize;
+                                let st = sorted_starts[sp];
+                                let ln = sorted_lens[sp];
+                                pairs.extend_from_slice(&sorted_pairs[st..st + ln]);
+                                offsets.push(pairs.len());
+                            }
+                            return FlatMatches { offsets, pairs };
+                        }
+                    }
+                }
+            }
+        }
+
         let n_threads = worker_count(n_q, 128);
         if n_threads == 1 {
             let mut ws = KnnWorkspace::with_capacity(k);
@@ -942,28 +1168,25 @@ fn fit_bias_regression_slopes(
     arm_indices: &[usize],
     weights: Option<&[f64]>,
 ) -> Result<Vec<f64>> {
-    let p = data.n_features();
-    let k = p + 1;
-    let mut x_data = Vec::with_capacity(arm_indices.len() * k);
-    let mut y_arm = Vec::with_capacity(arm_indices.len());
-    for &i in arm_indices {
-        x_data.push(1.0);
-        x_data.extend_from_slice(data.x().row(i)?);
-        y_arm.push(data.y()[i]);
-    }
-    let design = Matrix::from_vec(arm_indices.len(), k, x_data)?;
-    let gamma = qr_ols(&design, &y_arm, weights)?;
+    let gamma = qr_ols_indexed(data.x(), data.y(), arm_indices, None, true, weights)?;
     Ok(gamma[1..].to_vec())
 }
 
 /// Abadie & Imbens (2016, *Econometrica*) variance adjustment for matching on an
 /// estimated logistic propensity score.
+///
+/// Reuses prebuilt search indices and within-arm neighbor lists when available,
+/// and accumulates `c_vec`/`c_e1me`/`c_e2` directly from `data.x()` in parallel
+/// without allocating `design_matrix` or the `N x k` `local_cov` buffer.
 #[allow(clippy::too_many_arguments)]
 fn compute_ai_2016_ps_se(
     data: &ObservationalData,
     ps: &PropensityModel,
     config: &MatchingConfig,
-    space: &SearchSpace,
+    treated_index: &SearchIndex<'_>,
+    control_index: &SearchIndex<'_>,
+    within_t: &FlatMatches,
+    within_c: &FlatMatches,
     treated_idx: &[usize],
     control_idx: &[usize],
     retained: &[bool],
@@ -975,92 +1198,207 @@ fn compute_ai_2016_ps_se(
     let nf = n as f64;
     let d = data.d();
     let y = data.y();
+    let p = data.n_features();
+    let inc_int = ps.include_intercept;
+    let k = p + usize::from(inc_int);
+    let x_slice = data.x().as_slice();
     let e_hat = &ps.propensity_scores;
-    let design = data.design_matrix(ps.include_intercept)?;
-    let k = design.ncols();
 
-    // Need at least 2 within-arm neighbors (cluster size >= 3) when possible for stable local covariance.
     let j_cov_t = config.variance_matches.max(2).min(treated_idx.len() - 1);
     let j_cov_c = config.variance_matches.max(2).min(control_idx.len() - 1);
 
-    let t_idx = space.build_index(treated_idx);
-    let c_idx = space.build_index(control_idx);
-    let t_nbrs = t_idx.batch_query(treated_idx, j_cov_t, true, config.tie_tolerance);
-    let c_nbrs = c_idx.batch_query(control_idx, j_cov_c, true, config.tie_tolerance);
-
-    // Local within-arm Cov(X_tilde, Y | e_i, D = a) stored in a flat contiguous N x k buffer.
-    let design_slice = design.as_slice();
-    let mut local_cov = vec![0.0_f64; n * k];
-    let mut mean_x = vec![0.0_f64; k];
-    let mut diff_x = vec![0.0_f64; k];
-    let mut fill_cov = |arm_units: &[usize], nbrs: &FlatMatches| {
-        for (pos, &u) in arm_units.iter().enumerate() {
-            let nb = nbrs.get(pos);
-            let m = 1 + nb.len();
-            if m < 2 {
-                continue;
-            }
-            let mf = m as f64;
-            let mut mean_y = y[u];
-            let ru = &design_slice[u * k..(u + 1) * k];
-            mean_x.copy_from_slice(ru);
-            for &(_, j) in nb {
-                mean_y += y[j];
-                let rj = &design_slice[j * k..(j + 1) * k];
-                axpy_unrolled4(&mut mean_x, 1.0, rj);
-            }
-            mean_y /= mf;
-            let inv_m = 1.0 / mf;
-            for mx in mean_x.iter_mut().take(k) {
-                *mx *= inv_m;
-            }
-
-            let cov_u = &mut local_cov[u * k..(u + 1) * k];
-            cov_u.fill(0.0);
-            let dy_u = y[u] - mean_y;
-            for col in 0..k {
-                diff_x[col] = ru[col] - mean_x[col];
-            }
-            axpy_unrolled4(cov_u, dy_u, &diff_x);
-            for &(_, j) in nb {
-                let dy_j = y[j] - mean_y;
-                let rj = &design_slice[j * k..(j + 1) * k];
-                for col in 0..k {
-                    diff_x[col] = rj[col] - mean_x[col];
-                }
-                axpy_unrolled4(cov_u, dy_j, &diff_x);
-            }
-            let inv_df = 1.0 / ((m - 1) as f64);
-            for cv in cov_u.iter_mut().take(k) {
-                *cv *= inv_df;
-            }
-        }
-    };
-    fill_cov(treated_idx, &t_nbrs);
-    fill_cov(control_idx, &c_nbrs);
-
-    // Note: J_{beta,beta} = (1/N) * I(beta), so (1/N) * c^T J_{beta,beta}^{-1} c = c^T I(beta)^{-1} c.
-    let v_adj = match config.estimand {
-        Estimand::Ate => {
-            let mut c_vec = vec![0.0_f64; k];
-            for i in 0..n {
-                if !retained[i] {
+    // Inline local Cov(X_tilde, Y | e_i, D = a) reducer accumulating directly into (acc1, acc2).
+    // Note: intercept column 0 is constant 1.0, so its covariance with Y is identically 0.0.
+    let accum_arm_cov = |arm_units: &[usize],
+                         nbrs: &FlatMatches,
+                         weight_fn: &(dyn Fn(f64) -> (f64, f64) + Sync)|
+     -> (Vec<f64>, Vec<f64>) {
+        let n_q = arm_units.len();
+        let n_threads = worker_count(n_q, 2048);
+        let run_chunk = |start: usize, end: usize, a1: &mut [f64], a2: &mut [f64]| {
+            a1.fill(0.0);
+            a2.fill(0.0);
+            let mut mean_x = vec![0.0_f64; p];
+            let mut diff_x = vec![0.0_f64; p];
+            let mut cov_p = vec![0.0_f64; p];
+            let off = usize::from(inc_int);
+            for (pos, &u) in arm_units.iter().enumerate().take(end).skip(start) {
+                let (w1, w2) = weight_fn(e_hat[u]);
+                if w1 == 0.0 && w2 == 0.0 {
                     continue;
                 }
-                let ei = e_hat[i];
-                let wt = if d[i] == 1 {
-                    if ei > 0.0 {
-                        (1.0 - ei) / ei
-                    } else {
-                        0.0
+                let nb = nbrs.get(pos);
+                let m = 1 + nb.len();
+                if m < 2 {
+                    continue;
+                }
+                let mf = m as f64;
+                let mut mean_y = y[u];
+                let ru = &x_slice[u * p..(u + 1) * p];
+                mean_x.copy_from_slice(ru);
+                for &(_, j) in nb {
+                    mean_y += y[j];
+                    let rj = &x_slice[j * p..(j + 1) * p];
+                    axpy_unrolled4(&mut mean_x, 1.0, rj);
+                }
+                mean_y /= mf;
+                let inv_m = 1.0 / mf;
+                for mx in mean_x.iter_mut().take(p) {
+                    *mx *= inv_m;
+                }
+
+                cov_p.fill(0.0);
+                let dy_u = y[u] - mean_y;
+                for col in 0..p {
+                    diff_x[col] = ru[col] - mean_x[col];
+                }
+                axpy_unrolled4(&mut cov_p, dy_u, &diff_x);
+                for &(_, j) in nb {
+                    let dy_j = y[j] - mean_y;
+                    let rj = &x_slice[j * p..(j + 1) * p];
+                    for col in 0..p {
+                        diff_x[col] = rj[col] - mean_x[col];
                     }
-                } else if 1.0 - ei > 0.0 {
-                    ei / (1.0 - ei)
+                    axpy_unrolled4(&mut cov_p, dy_j, &diff_x);
+                }
+                let inv_df = 1.0 / ((m - 1) as f64);
+                if w1 != 0.0 {
+                    axpy_unrolled4(&mut a1[off..k], w1 * inv_df, &cov_p);
+                }
+                if w2 != 0.0 {
+                    axpy_unrolled4(&mut a2[off..k], w2 * inv_df, &cov_p);
+                }
+            }
+        };
+        if n_threads == 1 {
+            let mut a1 = vec![0.0_f64; k];
+            let mut a2 = vec![0.0_f64; k];
+            run_chunk(0, n_q, &mut a1, &mut a2);
+            (a1, a2)
+        } else {
+            let chunk = n_q.div_ceil(n_threads);
+            let active_t = n_q.div_ceil(chunk);
+            let mut t1 = vec![0.0_f64; active_t * k];
+            let mut t2 = vec![0.0_f64; active_t * k];
+            let r_ref = &run_chunk;
+            thread::scope(|s| {
+                let mut rest1 = t1.as_mut_slice();
+                let mut rest2 = t2.as_mut_slice();
+                for t in 0..active_t {
+                    let start = t * chunk;
+                    let end = (start + chunk).min(n_q);
+                    let (s1, tail1) = rest1.split_at_mut(k);
+                    let (s2, tail2) = rest2.split_at_mut(k);
+                    rest1 = tail1;
+                    rest2 = tail2;
+                    s.spawn(move || r_ref(start, end, s1, s2));
+                }
+            });
+            let mut a1 = t1[..k].to_vec();
+            let mut a2 = t2[..k].to_vec();
+            for t in 1..active_t {
+                axpy_unrolled4(&mut a1, 1.0, &t1[t * k..(t + 1) * k]);
+                axpy_unrolled4(&mut a2, 1.0, &t2[t * k..(t + 1) * k]);
+            }
+            (a1, a2)
+        }
+    };
+
+    let v_adj = match config.estimand {
+        Estimand::Ate => {
+            let owned_t;
+            let t_nbrs = if j_cov_t == config.variance_matches {
+                within_t
+            } else {
+                owned_t =
+                    treated_index.batch_query(treated_idx, j_cov_t, true, config.tie_tolerance);
+                &owned_t
+            };
+            let owned_c;
+            let c_nbrs = if j_cov_c == config.variance_matches {
+                within_c
+            } else {
+                owned_c =
+                    control_index.batch_query(control_idx, j_cov_c, true, config.tie_tolerance);
+                &owned_c
+            };
+            // Filter retained flags inline via arm unit index checks inside closures.
+            let mut c_vec = vec![0.0_f64; k];
+            let (ct, _) = accum_arm_cov(treated_idx, t_nbrs, &|ei| {
+                if ei > 0.0 {
+                    ((1.0 - ei) / ei, 0.0)
                 } else {
-                    0.0
-                };
-                if wt != 0.0 {
-                    axpy_unrolled4(&mut c_vec, wt, &local_cov[i * k..(i + 1) * k]);
+                    (0.0, 0.0)
+                }
+            });
+            let (cc, _) = accum_arm_cov(control_idx, c_nbrs, &|ei| {
+                if 1.0 - ei > 0.0 {
+                    (ei / (1.0 - ei), 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+            });
+            // Subtract dropped units if any caliper dropped units.
+            for col in 0..k {
+                c_vec[col] = ct[col] + cc[col];
+            }
+            if retained.iter().any(|&r| !r) {
+                let off = usize::from(inc_int);
+                let mut mean_x = vec![0.0_f64; p];
+                let mut diff_x = vec![0.0_f64; p];
+                let mut cov_p = vec![0.0_f64; p];
+                for (arm_units, nbrs) in [(treated_idx, t_nbrs), (control_idx, c_nbrs)] {
+                    for (pos, &u) in arm_units.iter().enumerate() {
+                        if retained[u] {
+                            continue;
+                        }
+                        let ei = e_hat[u];
+                        let wt = if d[u] == 1 {
+                            if ei > 0.0 {
+                                (1.0 - ei) / ei
+                            } else {
+                                0.0
+                            }
+                        } else if 1.0 - ei > 0.0 {
+                            ei / (1.0 - ei)
+                        } else {
+                            0.0
+                        };
+                        if wt == 0.0 {
+                            continue;
+                        }
+                        let nb = nbrs.get(pos);
+                        let m = 1 + nb.len();
+                        if m < 2 {
+                            continue;
+                        }
+                        let mf = m as f64;
+                        let mut mean_y = y[u];
+                        let ru = &x_slice[u * p..(u + 1) * p];
+                        mean_x.copy_from_slice(ru);
+                        for &(_, j) in nb {
+                            mean_y += y[j];
+                            axpy_unrolled4(&mut mean_x, 1.0, &x_slice[j * p..(j + 1) * p]);
+                        }
+                        mean_y /= mf;
+                        for mx in mean_x.iter_mut().take(p) {
+                            *mx /= mf;
+                        }
+                        cov_p.fill(0.0);
+                        let dy_u = y[u] - mean_y;
+                        for col in 0..p {
+                            diff_x[col] = ru[col] - mean_x[col];
+                        }
+                        axpy_unrolled4(&mut cov_p, dy_u, &diff_x);
+                        for &(_, j) in nb {
+                            let rj = &x_slice[j * p..(j + 1) * p];
+                            for col in 0..p {
+                                diff_x[col] = rj[col] - mean_x[col];
+                            }
+                            axpy_unrolled4(&mut cov_p, y[j] - mean_y, &diff_x);
+                        }
+                        axpy_unrolled4(&mut c_vec[off..k], -wt / ((m - 1) as f64), &cov_p);
+                    }
                 }
             }
             for cv in c_vec.iter_mut().take(k) {
@@ -1072,32 +1410,33 @@ fn compute_ai_2016_ps_se(
             (var_pop - quad).max(0.0)
         }
         Estimand::Att => {
-            // Abadie & Imbens (2016, Econometrica 84(2): 792, Theorem 2):
-            //   V_est,ATT = V_PATT - (1/p^2) c_tot^T I^{-1} c_tot + (1/p^2) c_tau^T I^{-1} c_tau,
-            // where:
-            //   c_2^raw = E[D (1 - e) (tau_i - tau_ATT) X]
-            //           = c_tau + E[e (1 - e) Cov(X, Y(0) | e)],
-            //   c_tau   = E[e (1 - e) (tau(X) - tau_ATT) X]
-            //           = c_2^raw - E[(1 - D) e Cov(X, Y(0) | e)],
-            //   c_tot   = c_tau + E[e Cov(X, Y(0) | e)]
-            //           = c_2^raw + E[(1 - D) (e^2 / (1 - e)) Cov(X, Y(0) | e)].
+            let owned_c;
+            let c_nbrs = if j_cov_c == config.variance_matches {
+                within_c
+            } else {
+                owned_c =
+                    control_index.batch_query(control_idx, j_cov_c, true, config.tie_tolerance);
+                &owned_c
+            };
             let n1_ret = treated_idx.iter().filter(|&&i| retained[i]).count() as f64;
             let p_ret = n1_ret / nf;
+            let (c_e1me, c_e2) = accum_arm_cov(control_idx, c_nbrs, &|ei| {
+                if 1.0 - ei > 0.0 {
+                    (ei, (ei * ei) / (1.0 - ei))
+                } else {
+                    (0.0, 0.0)
+                }
+            });
             let mut c2_raw = vec![0.0_f64; k];
-            let mut c_e1me = vec![0.0_f64; k];
-            let mut c_e2 = vec![0.0_f64; k];
-            for i in 0..n {
-                let ei = e_hat[i];
-                if d[i] == 0 {
-                    if 1.0 - ei > 0.0 {
-                        let cov_row = &local_cov[i * k..(i + 1) * k];
-                        axpy_unrolled4(&mut c_e1me, ei, cov_row);
-                        axpy_unrolled4(&mut c_e2, (ei * ei) / (1.0 - ei), cov_row);
+            let off = usize::from(inc_int);
+            for &i in treated_idx {
+                if retained[i] {
+                    let factor = (tau_i[i] - tau_hat) * (1.0 - e_hat[i]);
+                    let row = &x_slice[i * p..(i + 1) * p];
+                    if inc_int {
+                        c2_raw[0] += factor;
                     }
-                } else if retained[i] {
-                    let row = &design_slice[i * k..(i + 1) * k];
-                    let factor = (tau_i[i] - tau_hat) * (1.0 - ei);
-                    axpy_unrolled4(&mut c2_raw, factor, row);
+                    axpy_unrolled4(&mut c2_raw[off..k], factor, row);
                 }
             }
             let mut c_tot = vec![0.0_f64; k];
@@ -1115,25 +1454,34 @@ fn compute_ai_2016_ps_se(
             (var_pop - q_tot / (p_ret * p_ret) + q_tau / (p_ret * p_ret)).max(0.0)
         }
         Estimand::Atc => {
-            // Exact symmetric dual of Abadie & Imbens (2016) Theorem 2 under (Y, D) -> (-Y, 1 - D).
+            let owned_t;
+            let t_nbrs = if j_cov_t == config.variance_matches {
+                within_t
+            } else {
+                owned_t =
+                    treated_index.batch_query(treated_idx, j_cov_t, true, config.tie_tolerance);
+                &owned_t
+            };
             let n0_ret = control_idx.iter().filter(|&&i| retained[i]).count() as f64;
             let q_ret = n0_ret / nf;
+            let (c_e1me, c_1me2) = accum_arm_cov(treated_idx, t_nbrs, &|ei| {
+                if ei > 0.0 {
+                    let om = 1.0 - ei;
+                    (om, (om * om) / ei)
+                } else {
+                    (0.0, 0.0)
+                }
+            });
             let mut c2_raw = vec![0.0_f64; k];
-            let mut c_e1me = vec![0.0_f64; k];
-            let mut c_1me2 = vec![0.0_f64; k];
-            for i in 0..n {
-                let ei = e_hat[i];
-                if d[i] == 1 {
-                    if ei > 0.0 {
-                        let om = 1.0 - ei;
-                        let cov_row = &local_cov[i * k..(i + 1) * k];
-                        axpy_unrolled4(&mut c_e1me, om, cov_row);
-                        axpy_unrolled4(&mut c_1me2, (om * om) / ei, cov_row);
+            let off = usize::from(inc_int);
+            for &i in control_idx {
+                if retained[i] {
+                    let factor = (tau_i[i] - tau_hat) * e_hat[i];
+                    let row = &x_slice[i * p..(i + 1) * p];
+                    if inc_int {
+                        c2_raw[0] += factor;
                     }
-                } else if retained[i] {
-                    let row = &design_slice[i * k..(i + 1) * k];
-                    let factor = (tau_i[i] - tau_hat) * ei;
-                    axpy_unrolled4(&mut c2_raw, factor, row);
+                    axpy_unrolled4(&mut c2_raw[off..k], factor, row);
                 }
             }
             let mut c_tot = vec![0.0_f64; k];
@@ -1570,7 +1918,10 @@ fn estimate_matching_impl(
             data,
             ps,
             config,
-            &space,
+            &treated_index,
+            &control_index,
+            &within_t,
+            &within_c,
             &treated_idx,
             &control_idx,
             &retained,

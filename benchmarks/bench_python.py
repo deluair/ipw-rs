@@ -1923,6 +1923,7 @@ def run_bench_suite(path: Path, runs: int = 3) -> dict[str, Any]:
         "median_end_to_end_ms": float(np.median(warm_e2e)),
         "median_compute_ms": float(np.median(warm_comp)),
         "median_ms": float(np.median(warm_comp)),
+        "scale_ms_median": float(np.median(warm_comp)),
         "peak_rss_mb": peak_rss_mb(),
         "stage_medians_ms": stage_medians,
         **detail,
@@ -1970,6 +1971,7 @@ def main() -> None:
         "numpy_version": np.__version__,
         "statsmodels_version": sm.__version__,
         "peak_rss_mb": peak_rss_mb(),
+        "scale_ms_median": float(scale_res["median_compute_ms"]),
         "parity": parity_res,
         "scale": scale_res,
     }

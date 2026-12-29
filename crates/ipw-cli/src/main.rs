@@ -12,15 +12,15 @@ use std::time::Instant;
 use ipw_core::io::{stream_observational_csv, JsonValue, StreamingCsvReader};
 use ipw_core::linalg::neumaier_sum;
 use ipw_core::{
-    compute_balance, estimate_aipw, estimate_aipw_from_propensity, estimate_entropy_balance,
-    estimate_ipw, estimate_ipw_from_propensity, estimate_matching,
+    compute_balance, compute_balance_batch, estimate_aipw, estimate_aipw_from_propensity_cached,
+    estimate_entropy_balance, estimate_ipw, estimate_ipw_from_propensity, estimate_matching,
     estimate_matching_from_propensity, fit_propensity_logistic, format_love_plot_ascii,
     generate_synthetic_cohort, num_threads, set_num_threads, AipwConfig, AipwEstimate,
-    BalanceConfig, BalanceDiagnostics, BiasAdjustWeighting, DistanceMetric, DualSolveResult,
-    EntropyBalanceConfig, EntropyBalanceEstimate, Estimand, InferenceSummary, IpwConfig,
-    IpwEstimate, IpwNormalization, LogisticConfig, MatchingConfig, MatchingEstimate, MomentOrder,
-    ObservationalData, OutcomeModelSpec, PropensityModel, SmdDenominator, SyntheticDgpConfig,
-    TrimPolicy,
+    AipwOutcomeCache, BalanceConfig, BalanceDiagnostics, BiasAdjustWeighting, DistanceMetric,
+    DualSolveResult, EntropyBalanceConfig, EntropyBalanceEstimate, Estimand, InferenceSummary,
+    IpwConfig, IpwEstimate, IpwNormalization, LogisticConfig, MatchingConfig, MatchingEstimate,
+    MomentOrder, ObservationalData, OutcomeModelSpec, PropensityModel, SmdDenominator,
+    SyntheticDgpConfig, TrimPolicy,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -945,7 +945,8 @@ fn run_core_pipeline(
     let ipw_ms = t_ipw.elapsed().as_secs_f64() * 1_000.0;
 
     let t_aipw = Instant::now();
-    let aipw_ate = estimate_aipw_from_propensity(
+    let mut aipw_cache = AipwOutcomeCache::new();
+    let aipw_ate = estimate_aipw_from_propensity_cached(
         data,
         &ps,
         &AipwConfig {
@@ -955,9 +956,10 @@ fn run_core_pipeline(
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_att = estimate_aipw_from_propensity(
+    let aipw_att = estimate_aipw_from_propensity_cached(
         data,
         &ps,
         &AipwConfig {
@@ -967,9 +969,10 @@ fn run_core_pipeline(
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_ato = estimate_aipw_from_propensity(
+    let aipw_ato = estimate_aipw_from_propensity_cached(
         data,
         &ps,
         &AipwConfig {
@@ -979,6 +982,7 @@ fn run_core_pipeline(
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
     let aipw_ms = t_aipw.elapsed().as_secs_f64() * 1_000.0;
@@ -1051,36 +1055,39 @@ fn run_core_pipeline(
     let matching_ms = t_match.elapsed().as_secs_f64() * 1_000.0;
 
     let t_bal = Instant::now();
-    let bal_ipw_ate = compute_balance(
+    let mut bal_batch = compute_balance_batch(
         data,
-        &ipw_ate_hajek.weights.w_treated,
-        &ipw_ate_hajek.weights.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Pooled,
-            ..BalanceConfig::default()
-        },
+        &[
+            (
+                ipw_ate_hajek.weights.w_treated.as_slice(),
+                ipw_ate_hajek.weights.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Pooled,
+                    ..BalanceConfig::default()
+                },
+            ),
+            (
+                ipw_ato_hajek.weights.w_treated.as_slice(),
+                ipw_ato_hajek.weights.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Pooled,
+                    ..BalanceConfig::default()
+                },
+            ),
+            (
+                ebal_att.w_treated.as_slice(),
+                ebal_att.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Treated,
+                    ..BalanceConfig::default()
+                },
+            ),
+        ],
     )
     .map_err(|e| e.to_string())?;
-    let bal_ato = compute_balance(
-        data,
-        &ipw_ato_hajek.weights.w_treated,
-        &ipw_ato_hajek.weights.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Pooled,
-            ..BalanceConfig::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let bal_ebal_att = compute_balance(
-        data,
-        &ebal_att.w_treated,
-        &ebal_att.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Treated,
-            ..BalanceConfig::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let bal_ebal_att = bal_batch.pop().ok_or("missing bal_ebal_att")?;
+    let bal_ato = bal_batch.pop().ok_or("missing bal_ato")?;
+    let bal_ipw_ate = bal_batch.pop().ok_or("missing bal_ipw_ate")?;
     let balance_ms = t_bal.elapsed().as_secs_f64() * 1_000.0;
 
     Ok(FullSuiteOutput {
@@ -1328,7 +1335,8 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     // 3. Doubly Robust AIPW Suite (RRZ 1994 canonical + Hajek-normalized, ATE/ATT/ATC/ATO)
-    let aipw_ate = estimate_aipw_from_propensity(
+    let mut aipw_cache = AipwOutcomeCache::new();
+    let aipw_ate = estimate_aipw_from_propensity_cached(
         &data,
         &ps,
         &AipwConfig {
@@ -1339,9 +1347,10 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_ate_norm = estimate_aipw_from_propensity(
+    let aipw_ate_norm = estimate_aipw_from_propensity_cached(
         &data,
         &ps,
         &AipwConfig {
@@ -1352,9 +1361,10 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_att = estimate_aipw_from_propensity(
+    let aipw_att = estimate_aipw_from_propensity_cached(
         &data,
         &ps,
         &AipwConfig {
@@ -1364,9 +1374,10 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_atc = estimate_aipw_from_propensity(
+    let aipw_atc = estimate_aipw_from_propensity_cached(
         &data,
         &ps,
         &AipwConfig {
@@ -1376,9 +1387,10 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
-    let aipw_ato = estimate_aipw_from_propensity(
+    let aipw_ato = estimate_aipw_from_propensity_cached(
         &data,
         &ps,
         &AipwConfig {
@@ -1388,6 +1400,7 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
             alpha,
             ..AipwConfig::default()
         },
+        &mut aipw_cache,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1492,46 +1505,48 @@ fn cmd_parity(args: &ArgMap) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     // 6. Love-Plot Balance Diagnostics (SMD, VR, KS, ESS)
-    let bal_ipw_ate = compute_balance(
+    let mut bal_batch = compute_balance_batch(
         &data,
-        &ipw_ate_hajek.weights.w_treated,
-        &ipw_ate_hajek.weights.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Pooled,
-            ..BalanceConfig::default()
-        },
+        &[
+            (
+                ipw_ate_hajek.weights.w_treated.as_slice(),
+                ipw_ate_hajek.weights.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Pooled,
+                    ..BalanceConfig::default()
+                },
+            ),
+            (
+                ipw_ato_hajek.weights.w_treated.as_slice(),
+                ipw_ato_hajek.weights.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Pooled,
+                    ..BalanceConfig::default()
+                },
+            ),
+            (
+                ebal_att_m1.w_treated.as_slice(),
+                ebal_att_m1.w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Treated,
+                    ..BalanceConfig::default()
+                },
+            ),
+            (
+                m_att_mahal_bc.implied_w_treated.as_slice(),
+                m_att_mahal_bc.implied_w_control.as_slice(),
+                BalanceConfig {
+                    denominator: SmdDenominator::Treated,
+                    ..BalanceConfig::default()
+                },
+            ),
+        ],
     )
     .map_err(|e| e.to_string())?;
-    let bal_ato = compute_balance(
-        &data,
-        &ipw_ato_hajek.weights.w_treated,
-        &ipw_ato_hajek.weights.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Pooled,
-            ..BalanceConfig::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let bal_ebal_att = compute_balance(
-        &data,
-        &ebal_att_m1.w_treated,
-        &ebal_att_m1.w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Treated,
-            ..BalanceConfig::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let bal_match_att = compute_balance(
-        &data,
-        &m_att_mahal_bc.implied_w_treated,
-        &m_att_mahal_bc.implied_w_control,
-        &BalanceConfig {
-            denominator: SmdDenominator::Treated,
-            ..BalanceConfig::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let bal_match_att = bal_batch.pop().ok_or("missing bal_match_att")?;
+    let bal_ebal_att = bal_batch.pop().ok_or("missing bal_ebal_att")?;
+    let bal_ato = bal_batch.pop().ok_or("missing bal_ato")?;
+    let bal_ipw_ate = bal_batch.pop().ok_or("missing bal_ipw_ate")?;
 
     let elapsed_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
 
@@ -1711,6 +1726,31 @@ fn cmd_bench(args: &ArgMap) -> Result<(), String> {
     let median_comp = median_f64(&warm_compute_ms);
     let median_load = median_f64(&warm_load_ms);
 
+    // Measure 1-thread vs N-thread scaling on the same loaded dataset without redundant CSV I/O.
+    let threads_1_ms = if threads == 1 {
+        median_comp
+    } else {
+        set_num_threads(1);
+        let mut t1_runs = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t1 = Instant::now();
+            let _ = run_core_pipeline(&data, logistic_cfg, alpha, run_ps_match, run_mahal)?;
+            t1_runs.push(t1.elapsed().as_secs_f64() * 1_000.0);
+        }
+        set_num_threads(threads);
+        median_f64(&t1_runs)
+    };
+    let scaling_speedup = if median_comp > 0.0 {
+        threads_1_ms / median_comp
+    } else {
+        1.0
+    };
+    let mut threads_scaling = BTreeMap::new();
+    threads_scaling.insert("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms));
+    threads_scaling.insert("threads_n".to_string(), JsonValue::Integer(threads as i64));
+    threads_scaling.insert("threads_n_ms".to_string(), JsonValue::Number(median_comp));
+    threads_scaling.insert("speedup".to_string(), JsonValue::Number(scaling_speedup));
+
     let mut stage_medians = BTreeMap::new();
     stage_medians.insert("load_ms".to_string(), JsonValue::Number(median_load));
     stage_medians.insert(
@@ -1862,6 +1902,14 @@ fn cmd_bench(args: &ArgMap) -> Result<(), String> {
         JsonValue::Number(median_comp),
     );
     root.insert("median_ms".to_string(), JsonValue::Number(median_comp));
+    root.insert(
+        "scale_ms_median".to_string(),
+        JsonValue::Number(median_comp),
+    );
+    root.insert(
+        "threads_scaling".to_string(),
+        JsonValue::Object(threads_scaling),
+    );
     root.insert(
         "stage_medians_ms".to_string(),
         JsonValue::Object(stage_medians),

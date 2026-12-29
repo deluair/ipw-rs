@@ -3,13 +3,16 @@
 //! standardization, log-sum-exp stabilization, convex-hull infeasibility detection,
 //! and Zhao & Percival (2017) doubly robust M-estimation variance.
 
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use crate::data::{Estimand, ObservationalData};
 use crate::error::{IpwError, Result};
 use crate::linalg::{
-    axpy_unrolled4, dot, dot_unrolled4, independent_columns_qr, neumaier_sum, qr_ols,
-    solve_spd_robust, weighted_gram, worker_count, Matrix, NeumaierAccumulator,
+    axpy_unrolled4, dot, dot_unrolled4, gram_chunk_with_sq_into,
+    independent_columns_qr_indexed_standardized, independent_columns_qr_standardized, neumaier_sum,
+    qr_ols_indexed, solve_spd_robust, solve_spd_robust_into, weighted_cov_chunk_with_sq_into,
+    weighted_gram, worker_count, Matrix, NeumaierAccumulator, SpdSolveScratch,
 };
 use crate::stats::{kish_ess, InferenceSummary};
 
@@ -138,396 +141,158 @@ fn validate_ebal_config(config: &EntropyBalanceConfig) -> Result<()> {
     Ok(())
 }
 
-fn compute_weights_and_cbar_from_u_into(
-    c_tilde: &Matrix,
-    u_buf: &[f64],
-    l_val: f64,
-    weights: &mut [f64],
-    c_bar: &mut [f64],
-    thread_cbar_scratch: &mut Vec<f64>,
-) {
-    let n = c_tilde.nrows();
-    let r = c_tilde.ncols();
-    let c_slice = c_tilde.as_slice();
-    let n_threads = worker_count(n, 4096);
+/// Worker chunk summary produced by online log-sum-exp pass.
+#[derive(Clone, Copy)]
+struct EbalChunkStats {
+    max_u: f64,
+    sum_exp: f64,
+    had_nan: bool,
+}
 
-    if n_threads == 1 {
-        c_bar.fill(0.0);
-        for i in 0..n {
-            let wi = (u_buf[i] - l_val).exp();
-            weights[i] = wi;
-            let row = &c_slice[i * r..(i + 1) * r];
-            axpy_unrolled4(c_bar, wi, row);
+#[derive(Clone, Copy)]
+enum EbalCmd {
+    Idle,
+    EvalObjAndCbar,
+    EvalHessian { centered: bool },
+    NormalizeWeights,
+    Done,
+}
+
+struct EbalPoolShared {
+    generation: usize,
+    done_count: usize,
+    cmd: EbalCmd,
+    z: Vec<f64>,
+    c_bar: Vec<f64>,
+    norm_scales: Vec<f64>,
+    chunk_stats: Vec<EbalChunkStats>,
+    chunk_cb: Vec<Vec<f64>>,
+    chunk_tri: Vec<Vec<f64>>,
+}
+
+/// Single-pass online log-sum-exp (`FlashLSE`) over a chunk of `c_tilde`, computing:
+/// - `max_u = max_i u_i`
+/// - `sum_exp = sum_i exp(u_i - max_u)` (Neumaier-compensated across rescales)
+/// - `cb_out = sum_i exp(u_i - max_u) * c_tilde[i]`
+/// - unnormalized `w_chunk[i] = exp(u_i - max_u)` using strictly 1 `exp()` per row
+///   via backward suffix-product rescaling.
+#[allow(clippy::too_many_arguments)]
+fn eval_online_lse_chunk(
+    sub_c: &[f64],
+    sub_lq: &[f64],
+    z_tilde: &[f64],
+    r: usize,
+    w_chunk: &mut [f64],
+    cb_out: &mut [f64],
+    rescales: &mut Vec<(usize, f64)>,
+) -> EbalChunkStats {
+    let take = sub_lq.len();
+    cb_out.fill(0.0);
+    rescales.clear();
+    let mut m_t = f64::NEG_INFINITY;
+    let mut s_t = 0.0_f64;
+    let mut s_comp = 0.0_f64;
+
+    for i in 0..take {
+        let row = &sub_c[i * r..(i + 1) * r];
+        let ui = sub_lq[i] - dot_unrolled4(row, z_tilde);
+        if ui.is_nan() {
+            return EbalChunkStats {
+                max_u: f64::NAN,
+                sum_exp: f64::NAN,
+                had_nan: true,
+            };
         }
-    } else {
-        let chunk_rows = n.div_ceil(n_threads);
-        let active_threads = n.div_ceil(chunk_rows);
-        let needed = active_threads * r;
-        if thread_cbar_scratch.len() < needed {
-            thread_cbar_scratch.resize(needed, 0.0);
-        }
-        thread::scope(|s| {
-            let mut rest_w = &mut weights[..n];
-            let mut rest_cb = &mut thread_cbar_scratch[..needed];
-            let mut start = 0usize;
-            while start < n && !rest_w.is_empty() {
-                let take = chunk_rows.min(rest_w.len());
-                let (w_chunk, tail_w) = rest_w.split_at_mut(take);
-                let (cb_chunk, tail_cb) = rest_cb.split_at_mut(r);
-                rest_w = tail_w;
-                rest_cb = tail_cb;
-                let sub_u = &u_buf[start..start + take];
-                let sub_c = &c_slice[start * r..(start + take) * r];
-                s.spawn(move || {
-                    cb_chunk.fill(0.0);
-                    for i in 0..take {
-                        let wi = (sub_u[i] - l_val).exp();
-                        w_chunk[i] = wi;
-                        let row = &sub_c[i * r..(i + 1) * r];
-                        axpy_unrolled4(cb_chunk, wi, row);
-                    }
-                });
-                start += take;
+        if ui > m_t {
+            let scale = if m_t.is_finite() {
+                (m_t - ui).exp()
+            } else {
+                0.0
+            };
+            if i > 0 {
+                rescales.push((i, scale));
             }
-        });
-        c_bar.fill(0.0);
-        for t in 0..active_threads {
-            axpy_unrolled4(c_bar, 1.0, &thread_cbar_scratch[t * r..(t + 1) * r]);
+            s_t *= scale;
+            s_comp *= scale;
+            let t = s_t + 1.0;
+            if s_t.abs() >= 1.0 {
+                s_comp += (s_t - t) + 1.0;
+            } else {
+                s_comp += (1.0 - t) + s_t;
+            }
+            s_t = t;
+            if scale == 0.0 {
+                cb_out.copy_from_slice(row);
+            } else {
+                for (cb_v, &xv) in cb_out.iter_mut().zip(row.iter()) {
+                    *cb_v = *cb_v * scale + xv;
+                }
+            }
+            w_chunk[i] = 1.0;
+            m_t = ui;
+        } else if ui == f64::NEG_INFINITY {
+            w_chunk[i] = 0.0;
+        } else {
+            let e = (ui - m_t).exp();
+            let t = s_t + e;
+            if s_t.abs() >= e.abs() {
+                s_comp += (s_t - t) + e;
+            } else {
+                s_comp += (e - t) + s_t;
+            }
+            s_t = t;
+            w_chunk[i] = e;
+            axpy_unrolled4(cb_out, e, row);
         }
+    }
+
+    // Apply cumulative suffix rescale factors backwards so w_chunk[i] == exp(u_i - m_t).
+    if !rescales.is_empty() {
+        let mut mult = 1.0_f64;
+        let mut hi = rescales[rescales.len() - 1].0;
+        for idx in (0..rescales.len()).rev() {
+            let (pos, sc) = rescales[idx];
+            mult *= sc;
+            let lo = if idx > 0 { rescales[idx - 1].0 } else { 0 };
+            hi = pos;
+            if mult == 0.0 {
+                w_chunk[lo..hi].fill(0.0);
+            } else {
+                for wv in &mut w_chunk[lo..hi] {
+                    *wv *= mult;
+                }
+            }
+        }
+        let _ = hi;
+    }
+
+    EbalChunkStats {
+        max_u: m_t,
+        sum_exp: s_t + s_comp,
+        had_nan: false,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_dual_objective_and_weights_into(
-    c_tilde: &Matrix,
-    log_q: &[f64],
-    z_tilde: &[f64],
-    u_buf: &mut [f64],
-    weights: &mut [f64],
-    c_bar: &mut [f64],
-    thread_cbar_scratch: &mut Vec<f64>,
-) -> Result<f64> {
-    let n = c_tilde.nrows();
-    let r = c_tilde.ncols();
-    let c_slice = c_tilde.as_slice();
-    let n_threads = worker_count(n, 4096);
-
-    let (u_max, sum_exp) = if n_threads == 1 {
-        let mut local_max = f64::NEG_INFINITY;
-        for i in 0..n {
-            let row = &c_slice[i * r..(i + 1) * r];
-            let ui = log_q[i] - dot_unrolled4(row, z_tilde);
-            if ui.is_nan() {
-                return Err(IpwError::NonFiniteValue {
-                    context: "ebal::eval_dual u_i".to_string(),
-                    index: Some(i),
-                });
-            }
-            if ui > local_max {
-                local_max = ui;
-            }
-            u_buf[i] = ui;
-        }
-        let mut exp_acc = NeumaierAccumulator::new();
-        for &ui in u_buf.iter().take(n) {
-            exp_acc.add((ui - local_max).exp());
-        }
-        (local_max, exp_acc.finish())
-    } else {
-        let chunk_rows = n.div_ceil(n_threads);
-        let max_parts: Vec<Result<f64>> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            let mut rest_u = &mut u_buf[..n];
-            let mut start = 0usize;
-            while start < n && !rest_u.is_empty() {
-                let take = chunk_rows.min(rest_u.len());
-                let (u_chunk, tail) = rest_u.split_at_mut(take);
-                rest_u = tail;
-                let sub_c = &c_slice[start * r..(start + take) * r];
-                let sub_lq = &log_q[start..start + take];
-                handles.push(s.spawn(move || -> Result<f64> {
-                    let mut lm = f64::NEG_INFINITY;
-                    for i in 0..take {
-                        let row = &sub_c[i * r..(i + 1) * r];
-                        let ui = sub_lq[i] - dot_unrolled4(row, z_tilde);
-                        if ui.is_nan() {
-                            return Err(IpwError::NonFiniteValue {
-                                context: "ebal::eval_dual u_i".to_string(),
-                                index: Some(start + i),
-                            });
-                        }
-                        if ui > lm {
-                            lm = ui;
-                        }
-                        u_chunk[i] = ui;
-                    }
-                    Ok(lm)
-                }));
-                start += take;
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                match h.join() {
-                    Ok(res) => out.push(res),
-                    Err(_) => out.push(Err(IpwError::IoError {
-                        message: "worker thread panicked in ebal::eval_dual".to_string(),
-                    })),
-                }
-            }
-            out
-        });
-        let mut global_max = f64::NEG_INFINITY;
-        for res in max_parts {
-            let lm = res?;
-            if lm > global_max {
-                global_max = lm;
-            }
-        }
-        let exp_parts: Vec<f64> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let start = t * chunk_rows;
-                if start >= n {
-                    break;
-                }
-                let end = (start + chunk_rows).min(n);
-                let sub_u = &u_buf[start..end];
-                handles.push(s.spawn(move || {
-                    let mut acc = NeumaierAccumulator::new();
-                    for &ui in sub_u {
-                        acc.add((ui - global_max).exp());
-                    }
-                    acc.finish()
-                }));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    out.push(v);
-                }
-            }
-            out
-        });
-        (global_max, neumaier_sum(&exp_parts))
-    };
-
-    if !sum_exp.is_finite() || sum_exp <= 0.0 {
-        return Err(IpwError::ConvexHullInfeasible {
-            max_imbalance: f64::INFINITY,
-        });
-    }
-    let l_val = u_max + sum_exp.ln();
-    compute_weights_and_cbar_from_u_into(
-        c_tilde,
-        u_buf,
-        l_val,
-        weights,
-        c_bar,
-        thread_cbar_scratch,
-    );
-    Ok(l_val)
-}
-
-fn eval_dual_objective_only_into(
-    c_tilde: &Matrix,
-    log_q: &[f64],
-    z_tilde: &[f64],
-    u_buf: &mut [f64],
-) -> f64 {
-    let n = c_tilde.nrows();
-    let r = c_tilde.ncols();
-    let c_slice = c_tilde.as_slice();
-    let n_threads = worker_count(n, 4096);
-
-    if n_threads == 1 {
-        let mut u_max = f64::NEG_INFINITY;
-        for i in 0..n {
-            let row = &c_slice[i * r..(i + 1) * r];
-            let ui = log_q[i] - dot_unrolled4(row, z_tilde);
-            if ui > u_max {
-                u_max = ui;
-            }
-            u_buf[i] = ui;
-        }
-        if !u_max.is_finite() {
-            return f64::INFINITY;
-        }
-        let mut exp_acc = NeumaierAccumulator::new();
-        for &ui in u_buf.iter().take(n) {
-            exp_acc.add((ui - u_max).exp());
-        }
-        let sum_exp = exp_acc.finish();
-        if !sum_exp.is_finite() || sum_exp <= 0.0 {
-            f64::INFINITY
-        } else {
-            u_max + sum_exp.ln()
-        }
-    } else {
-        let chunk_rows = n.div_ceil(n_threads);
-        let max_parts: Vec<f64> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            let mut rest_u = &mut u_buf[..n];
-            let mut start = 0usize;
-            while start < n && !rest_u.is_empty() {
-                let take = chunk_rows.min(rest_u.len());
-                let (u_chunk, tail) = rest_u.split_at_mut(take);
-                rest_u = tail;
-                let sub_c = &c_slice[start * r..(start + take) * r];
-                let sub_lq = &log_q[start..start + take];
-                handles.push(s.spawn(move || {
-                    let mut lm = f64::NEG_INFINITY;
-                    for i in 0..take {
-                        let row = &sub_c[i * r..(i + 1) * r];
-                        let ui = sub_lq[i] - dot_unrolled4(row, z_tilde);
-                        if ui > lm {
-                            lm = ui;
-                        }
-                        u_chunk[i] = ui;
-                    }
-                    lm
-                }));
-                start += take;
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    out.push(v);
-                }
-            }
-            out
-        });
-        let u_max = max_parts.into_iter().fold(f64::NEG_INFINITY, f64::max);
-        if !u_max.is_finite() {
-            return f64::INFINITY;
-        }
-        let exp_parts: Vec<f64> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let start = t * chunk_rows;
-                if start >= n {
-                    break;
-                }
-                let end = (start + chunk_rows).min(n);
-                let sub_u = &u_buf[start..end];
-                handles.push(s.spawn(move || {
-                    let mut acc = NeumaierAccumulator::new();
-                    for &ui in sub_u {
-                        acc.add((ui - u_max).exp());
-                    }
-                    acc.finish()
-                }));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    out.push(v);
-                }
-            }
-            out
-        });
-        let sum_exp = neumaier_sum(&exp_parts);
-        if !sum_exp.is_finite() || sum_exp <= 0.0 {
-            f64::INFINITY
-        } else {
-            u_max + sum_exp.ln()
-        }
-    }
-}
-
-fn weighted_cov_hessian_chunk_into(
-    c_slice: &[f64],
-    weights: &[f64],
+fn eval_ebal_hessian_chunk(
+    sub_c: &[f64],
+    w_chunk: &[f64],
     c_bar: &[f64],
     r: usize,
-    diff: &mut [f64],
-    acc: &mut [f64],
-) {
-    acc.fill(0.0);
-    for (i, &w) in weights.iter().enumerate() {
-        if w == 0.0 {
-            continue;
-        }
-        let row = &c_slice[i * r..(i + 1) * r];
-        for j in 0..r {
-            diff[j] = row[j] - c_bar[j];
-        }
-        let mut idx = 0usize;
-        for a in 0..r {
-            let len = r - a;
-            let wa = w * diff[a];
-            if wa != 0.0 {
-                axpy_unrolled4(&mut acc[idx..idx + len], wa, &diff[a..r]);
-            }
-            idx += len;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_dual_hessian_into(
-    c_tilde: &Matrix,
-    weights: &[f64],
-    c_bar: &[f64],
+    centered: bool,
+    norm_scale: f64,
     diff_buf: &mut [f64],
+    sq_buf: &mut [f64],
     tri_buf: &mut [f64],
-    thread_diff_scratch: &mut Vec<f64>,
-    thread_tri_scratch: &mut Vec<f64>,
-    hess_out: &mut Matrix,
 ) {
-    let n = c_tilde.nrows();
-    let r = c_tilde.ncols();
-    let c_slice = c_tilde.as_slice();
-    let n_threads = worker_count(n, 2048);
-    let tri_len = r * (r + 1) / 2;
-
-    if n_threads == 1 {
-        weighted_cov_hessian_chunk_into(c_slice, weights, c_bar, r, diff_buf, tri_buf);
+    if centered {
+        weighted_cov_chunk_with_sq_into(sub_c, w_chunk, c_bar, r, diff_buf, sq_buf, tri_buf);
     } else {
-        let chunk_rows = n.div_ceil(n_threads);
-        let active_threads = n.div_ceil(chunk_rows);
-        let need_diff = active_threads * r;
-        let need_tri = active_threads * tri_len;
-        if thread_diff_scratch.len() < need_diff {
-            thread_diff_scratch.resize(need_diff, 0.0);
-        }
-        if thread_tri_scratch.len() < need_tri {
-            thread_tri_scratch.resize(need_tri, 0.0);
-        }
-        thread::scope(|s| {
-            let mut rest_diff = &mut thread_diff_scratch[..need_diff];
-            let mut rest_tri = &mut thread_tri_scratch[..need_tri];
-            for t in 0..active_threads {
-                let start = t * chunk_rows;
-                let end = (start + chunk_rows).min(n);
-                let (d_slot, tail_d) = rest_diff.split_at_mut(r);
-                let (t_slot, tail_t) = rest_tri.split_at_mut(tri_len);
-                rest_diff = tail_d;
-                rest_tri = tail_t;
-                let sub_c = &c_slice[start * r..end * r];
-                let sub_w = &weights[start..end];
-                s.spawn(move || {
-                    weighted_cov_hessian_chunk_into(sub_c, sub_w, c_bar, r, d_slot, t_slot);
-                });
-            }
-        });
-        tri_buf.fill(0.0);
-        for t in 0..active_threads {
-            axpy_unrolled4(
-                tri_buf,
-                1.0,
-                &thread_tri_scratch[t * tri_len..(t + 1) * tri_len],
-            );
-        }
+        gram_chunk_with_sq_into(sub_c, w_chunk, r, sq_buf, tri_buf);
     }
-
-    let h_slice = hess_out.as_mut_slice();
-    let mut idx = 0usize;
-    for a in 0..r {
-        for b in a..r {
-            let val = tri_buf[idx];
-            idx += 1;
-            h_slice[a * r + b] = val;
-            h_slice[b * r + a] = val;
+    if norm_scale != 1.0 {
+        for v in tri_buf.iter_mut() {
+            *v *= norm_scale;
         }
     }
 }
@@ -543,16 +308,18 @@ fn inf_norm(v: &[f64]) -> f64 {
     m
 }
 
-/// Internal dual solver returning `(DualSolveResult, retained_original_column_indices)`.
+/// Internal dual solver accepting either full matrix or indexed rows without copying
+/// the source matrix, reusing a single persistent scoped worker pool across all Newton iterations.
 fn solve_entropy_dual_internal(
     source_constraints: &Matrix,
+    row_indices: Option<&[usize]>,
     target_moments: &[f64],
     base_weights: Option<&[f64]>,
     config: &EntropyBalanceConfig,
 ) -> Result<(DualSolveResult, Vec<usize>)> {
     validate_ebal_config(config)?;
 
-    let n_s = source_constraints.nrows();
+    let n_s = row_indices.map_or_else(|| source_constraints.nrows(), |idx| idx.len());
     let r_raw = source_constraints.ncols();
     if n_s < 2 || r_raw == 0 {
         return Err(IpwError::EmptyInput {
@@ -567,12 +334,15 @@ fn solve_entropy_dual_internal(
             context: "ebal::solve_entropy_dual target_moments".to_string(),
         });
     }
-    for (idx, &v) in source_constraints.as_slice().iter().enumerate() {
-        if !v.is_finite() {
-            return Err(IpwError::NonFiniteValue {
-                context: "ebal::solve_entropy_dual source_constraints".to_string(),
-                index: Some(idx),
-            });
+    let src_slice = source_constraints.as_slice();
+    if row_indices.is_none() {
+        for (idx, &v) in src_slice.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(IpwError::NonFiniteValue {
+                    context: "ebal::solve_entropy_dual source_constraints".to_string(),
+                    index: Some(idx),
+                });
+            }
         }
     }
     for (idx, &m) in target_moments.iter().enumerate() {
@@ -585,7 +355,7 @@ fn solve_entropy_dual_internal(
     }
 
     // Normalize base weights q_i > 0 to sum to 1.
-    let q: Vec<f64> = match base_weights {
+    let log_q: Vec<f64> = match base_weights {
         Some(bw) => {
             if bw.len() != n_s {
                 return Err(IpwError::DimensionMismatch {
@@ -609,36 +379,155 @@ fn solve_entropy_dual_internal(
                 }
             }
             let sum_bw = neumaier_sum(bw);
-            bw.iter().map(|&w| w / sum_bw).collect()
+            bw.iter().map(|&w| (w / sum_bw).ln()).collect()
         }
-        None => vec![1.0 / (n_s as f64); n_s],
+        None => vec![-(n_s as f64).ln(); n_s],
     };
-    let log_q: Vec<f64> = q.iter().map(|&qi| qi.ln()).collect();
 
-    // Step 1: Identify non-constant columns & check constant-column feasibility via row-major passes.
-    let src_slice = source_constraints.as_slice();
-    let mut mean_accs = vec![NeumaierAccumulator::new(); r_raw];
+    // Step 1: Parallel row-major column means and SDs (zero intermediate matrix copy).
     let nf = n_s as f64;
-    for i in 0..n_s {
-        let row = &src_slice[i * r_raw..(i + 1) * r_raw];
-        for (acc, &v) in mean_accs.iter_mut().zip(row.iter()) {
-            acc.add(v);
+    let stat_threads = worker_count(n_s, 8192);
+    let (raw_means, raw_sds) = if stat_threads == 1 {
+        let mut mean_accs = vec![NeumaierAccumulator::new(); r_raw];
+        if let Some(idxs) = row_indices {
+            for &ri in idxs {
+                let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                for (acc, &v) in mean_accs.iter_mut().zip(row.iter()) {
+                    acc.add(v);
+                }
+            }
+        } else {
+            for i in 0..n_s {
+                let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                for (acc, &v) in mean_accs.iter_mut().zip(row.iter()) {
+                    acc.add(v);
+                }
+            }
         }
-    }
-    let raw_means: Vec<f64> = mean_accs.into_iter().map(|a| a.finish() / nf).collect();
-
-    let mut sq_accs = vec![NeumaierAccumulator::new(); r_raw];
-    for i in 0..n_s {
-        let row = &src_slice[i * r_raw..(i + 1) * r_raw];
-        for ((acc, &v), &mj) in sq_accs.iter_mut().zip(row.iter()).zip(raw_means.iter()) {
-            let d = v - mj;
-            acc.add(d * d);
+        let means: Vec<f64> = mean_accs.into_iter().map(|a| a.finish() / nf).collect();
+        let mut sq_accs = vec![NeumaierAccumulator::new(); r_raw];
+        if let Some(idxs) = row_indices {
+            for &ri in idxs {
+                let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                for ((acc, &v), &mj) in sq_accs.iter_mut().zip(row.iter()).zip(means.iter()) {
+                    let d = v - mj;
+                    acc.add(d * d);
+                }
+            }
+        } else {
+            for i in 0..n_s {
+                let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                for ((acc, &v), &mj) in sq_accs.iter_mut().zip(row.iter()).zip(means.iter()) {
+                    let d = v - mj;
+                    acc.add(d * d);
+                }
+            }
         }
-    }
-    let raw_sds: Vec<f64> = sq_accs
-        .into_iter()
-        .map(|a| (a.finish() / nf).sqrt())
-        .collect();
+        let sds: Vec<f64> = sq_accs
+            .into_iter()
+            .map(|a| (a.finish() / nf).sqrt())
+            .collect();
+        (means, sds)
+    } else {
+        let chunk_rows = n_s.div_ceil(stat_threads);
+        let sum_parts: Vec<Vec<f64>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stat_threads);
+            for t in 0..stat_threads {
+                let start = t * chunk_rows;
+                if start >= n_s {
+                    break;
+                }
+                let end = (start + chunk_rows).min(n_s);
+                handles.push(s.spawn(move || {
+                    let mut accs = vec![NeumaierAccumulator::new(); r_raw];
+                    if let Some(idxs) = row_indices {
+                        for &ri in &idxs[start..end] {
+                            let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                            for (acc, &v) in accs.iter_mut().zip(row.iter()) {
+                                acc.add(v);
+                            }
+                        }
+                    } else {
+                        for i in start..end {
+                            let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                            for (acc, &v) in accs.iter_mut().zip(row.iter()) {
+                                acc.add(v);
+                            }
+                        }
+                    }
+                    accs.into_iter().map(NeumaierAccumulator::finish).collect()
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.push(v);
+                }
+            }
+            out
+        });
+        let mut tot_accs = vec![NeumaierAccumulator::new(); r_raw];
+        for part in sum_parts {
+            for (acc, v) in tot_accs.iter_mut().zip(part) {
+                acc.add(v);
+            }
+        }
+        let means: Vec<f64> = tot_accs.into_iter().map(|a| a.finish() / nf).collect();
+        let means_ref = &means;
+        let sq_parts: Vec<Vec<f64>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stat_threads);
+            for t in 0..stat_threads {
+                let start = t * chunk_rows;
+                if start >= n_s {
+                    break;
+                }
+                let end = (start + chunk_rows).min(n_s);
+                handles.push(s.spawn(move || {
+                    let mut accs = vec![NeumaierAccumulator::new(); r_raw];
+                    if let Some(idxs) = row_indices {
+                        for &ri in &idxs[start..end] {
+                            let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                            for ((acc, &v), &mj) in
+                                accs.iter_mut().zip(row.iter()).zip(means_ref.iter())
+                            {
+                                let d = v - mj;
+                                acc.add(d * d);
+                            }
+                        }
+                    } else {
+                        for i in start..end {
+                            let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                            for ((acc, &v), &mj) in
+                                accs.iter_mut().zip(row.iter()).zip(means_ref.iter())
+                            {
+                                let d = v - mj;
+                                acc.add(d * d);
+                            }
+                        }
+                    }
+                    accs.into_iter().map(NeumaierAccumulator::finish).collect()
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.push(v);
+                }
+            }
+            out
+        });
+        let mut tot_sq = vec![NeumaierAccumulator::new(); r_raw];
+        for part in sq_parts {
+            for (acc, v) in tot_sq.iter_mut().zip(part) {
+                acc.add(v);
+            }
+        }
+        let sds: Vec<f64> = tot_sq
+            .into_iter()
+            .map(|a| (a.finish() / nf).sqrt())
+            .collect();
+        (means, sds)
+    };
 
     let mut non_const_cols = Vec::with_capacity(r_raw);
     for j in 0..r_raw {
@@ -657,6 +546,7 @@ fn solve_entropy_dual_internal(
     }
 
     if non_const_cols.is_empty() {
+        let q: Vec<f64> = log_q.iter().map(|&lq| lq.exp()).collect();
         let ess = kish_ess(&q)?;
         return Ok((
             DualSolveResult {
@@ -674,23 +564,31 @@ fn solve_entropy_dual_internal(
         ));
     }
 
-    // Center by source mean & scale by source SD before pivoted QR so affine
-    // dependencies with the normalization constraint sum(w) = 1 are pruned cleanly.
-    let n_nc = non_const_cols.len();
-    let mut centered_nc_data = Vec::with_capacity(n_s * n_nc);
-    for i in 0..n_s {
-        let row = &src_slice[i * r_raw..(i + 1) * r_raw];
-        for &orig_j in &non_const_cols {
-            centered_nc_data.push((row[orig_j] - raw_means[orig_j]) / raw_sds[orig_j]);
-        }
-    }
-    let centered_nc = Matrix::from_vec(n_s, n_nc, centered_nc_data)?;
-    let indep_local = independent_columns_qr(&centered_nc, config.collinearity_tol)?;
+    // Zero-allocation streaming TSQR rank check on standardized non-constant columns.
+    let indep_local = if let Some(idxs) = row_indices {
+        independent_columns_qr_indexed_standardized(
+            source_constraints,
+            idxs,
+            &raw_means,
+            &raw_sds,
+            &non_const_cols,
+            config.collinearity_tol,
+        )?
+    } else {
+        independent_columns_qr_standardized(
+            source_constraints,
+            &raw_means,
+            &raw_sds,
+            &non_const_cols,
+            config.collinearity_tol,
+        )?
+    };
     let retained_cols: Vec<usize> = indep_local.iter().map(|&pos| non_const_cols[pos]).collect();
     let r = retained_cols.len();
     let dropped_collinear = r_raw - r;
 
     if r == 0 {
+        let q: Vec<f64> = log_q.iter().map(|&lq| lq.exp()).collect();
         let ess = kish_ess(&q)?;
         return Ok((
             DualSolveResult {
@@ -708,142 +606,655 @@ fn solve_entropy_dual_internal(
         ));
     }
 
-    // Step 2: Build target-centered standardized matrix C_tilde (n_s x r) in row-major order.
+    // Step 2: Build target-centered standardized matrix C_tilde (n_s x r) in parallel.
     let scales: Vec<f64> = retained_cols.iter().map(|&j| raw_sds[j]).collect();
+    let inv_scales: Vec<f64> = scales.iter().map(|&s| 1.0 / s).collect();
     let targets_ret: Vec<f64> = retained_cols.iter().map(|&j| target_moments[j]).collect();
-    let mut c_tilde_data = Vec::with_capacity(n_s * r);
-    for i in 0..n_s {
-        let row = &src_slice[i * r_raw..(i + 1) * r_raw];
-        for (l, &orig_j) in retained_cols.iter().enumerate() {
-            c_tilde_data.push((row[orig_j] - targets_ret[l]) / scales[l]);
+    let mut c_tilde_data = vec![0.0_f64; n_s * r];
+    let build_threads = worker_count(n_s, 8192);
+    if build_threads == 1 {
+        if let Some(idxs) = row_indices {
+            for (i, &ri) in idxs.iter().enumerate() {
+                let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                let dst = &mut c_tilde_data[i * r..(i + 1) * r];
+                for (l, &orig_j) in retained_cols.iter().enumerate() {
+                    dst[l] = (row[orig_j] - targets_ret[l]) * inv_scales[l];
+                }
+            }
+        } else {
+            for i in 0..n_s {
+                let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                let dst = &mut c_tilde_data[i * r..(i + 1) * r];
+                for (l, &orig_j) in retained_cols.iter().enumerate() {
+                    dst[l] = (row[orig_j] - targets_ret[l]) * inv_scales[l];
+                }
+            }
         }
+    } else {
+        let chunk_rows = n_s.div_ceil(build_threads);
+        let ret_ref = &retained_cols;
+        let tgt_ref = &targets_ret;
+        let inv_ref = &inv_scales;
+        thread::scope(|s| {
+            let mut rest = c_tilde_data.as_mut_slice();
+            let mut start = 0usize;
+            while start < n_s && !rest.is_empty() {
+                let take = chunk_rows.min(n_s - start);
+                let (slab, tail) = rest.split_at_mut(take * r);
+                rest = tail;
+                s.spawn(move || {
+                    if let Some(idxs) = row_indices {
+                        for local_i in 0..take {
+                            let ri = idxs[start + local_i];
+                            let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                            let dst = &mut slab[local_i * r..(local_i + 1) * r];
+                            for (l, &orig_j) in ret_ref.iter().enumerate() {
+                                dst[l] = (row[orig_j] - tgt_ref[l]) * inv_ref[l];
+                            }
+                        }
+                    } else {
+                        for local_i in 0..take {
+                            let row = &src_slice
+                                [(start + local_i) * r_raw..(start + local_i + 1) * r_raw];
+                            let dst = &mut slab[local_i * r..(local_i + 1) * r];
+                            for (l, &orig_j) in ret_ref.iter().enumerate() {
+                                dst[l] = (row[orig_j] - tgt_ref[l]) * inv_ref[l];
+                            }
+                        }
+                    }
+                });
+                start += take;
+            }
+        });
     }
-    let c_tilde = Matrix::from_vec(n_s, r, c_tilde_data)?;
 
-    // Step 3: Unconstrained Dual Newton-Raphson on Z_tilde in R^r with zero-allocation workspace reuse.
+    // Step 3: Unconstrained Dual Newton-Raphson with single persistent scoped worker pool,
+    // online LSE (1 exp() per row), 4-row register-tiled Hessian, and reusable SpdSolveScratch.
+    let tri_len = r * (r + 1) / 2;
+    let sq_len = r * r;
     let mut z_tilde = vec![0.0_f64; r];
-    let mut u_buf = vec![0.0_f64; n_s];
-    let mut weights = vec![0.0_f64; n_s];
-    let mut c_bar = vec![0.0_f64; r];
     let mut z_cand = vec![0.0_f64; r];
-    let mut diff_buf = vec![0.0_f64; r];
-    let mut tri_buf = vec![0.0_f64; r * (r + 1) / 2];
-    let mut thread_cbar_scratch = Vec::new();
-    let mut thread_diff_scratch = Vec::new();
-    let mut thread_tri_scratch = Vec::new();
+    let mut c_bar = vec![0.0_f64; r];
+    let mut delta = vec![0.0_f64; r];
+    let mut weights = vec![0.0_f64; n_s];
     let mut hess = Matrix::zeros(r, r);
+    let mut tri_total = vec![0.0_f64; tri_len];
+    let mut spd_scratch = SpdSolveScratch::new(r);
 
-    let mut l_val = eval_dual_objective_and_weights_into(
-        &c_tilde,
-        &log_q,
-        &z_tilde,
-        &mut u_buf,
-        &mut weights,
-        &mut c_bar,
-        &mut thread_cbar_scratch,
-    )?;
-    let mut g_inf = inf_norm(&c_bar);
+    let n_threads = worker_count(n_s, 4096);
     let mut iterations = 0usize;
-    let mut converged = g_inf <= config.tolerance;
+    let mut converged = false;
+    let mut l_val = 0.0_f64;
+    let mut g_inf = 0.0_f64;
 
-    if !converged {
-        for iter in 1..=config.max_iter {
-            iterations = iter;
-            compute_dual_hessian_into(
-                &c_tilde,
-                &weights,
-                &c_bar,
-                &mut diff_buf,
-                &mut tri_buf,
-                &mut thread_diff_scratch,
-                &mut thread_tri_scratch,
-                &mut hess,
-            );
-            // Gradient is g = -c_bar, so Newton step solves H * delta = -g = c_bar.
-            let delta = match solve_spd_robust(&hess, &c_bar) {
-                Ok(d) => d,
-                Err(_) => {
+    let solve_outcome: Result<()> = if n_threads == 1 {
+        let mut rescales = Vec::with_capacity(64);
+        let mut diff_buf = vec![0.0_f64; r];
+        let mut sq_buf = vec![0.0_f64; sq_len];
+        let mut tri_buf = vec![0.0_f64; tri_len];
+
+        let st = eval_online_lse_chunk(
+            &c_tilde_data,
+            &log_q,
+            &z_tilde,
+            r,
+            &mut weights,
+            &mut c_bar,
+            &mut rescales,
+        );
+        if st.had_nan {
+            return Err(IpwError::NonFiniteValue {
+                context: "ebal::eval_dual u_i".to_string(),
+                index: None,
+            });
+        }
+        if !st.sum_exp.is_finite() || st.sum_exp <= 0.0 {
+            return Err(IpwError::ConvexHullInfeasible {
+                max_imbalance: f64::INFINITY,
+            });
+        }
+        let mut norm_scale = 1.0 / st.sum_exp;
+        l_val = st.max_u + st.sum_exp.ln();
+        for cbv in c_bar.iter_mut() {
+            *cbv *= norm_scale;
+        }
+        g_inf = inf_norm(&c_bar);
+        converged = g_inf <= config.tolerance;
+
+        if !converged {
+            for iter in 1..=config.max_iter {
+                iterations = iter;
+                let centered = g_inf > 1.0;
+                eval_ebal_hessian_chunk(
+                    &c_tilde_data,
+                    &weights,
+                    &c_bar,
+                    r,
+                    centered,
+                    norm_scale,
+                    &mut diff_buf,
+                    &mut sq_buf,
+                    &mut tri_buf,
+                );
+                let h_slice = hess.as_mut_slice();
+                let mut idx = 0usize;
+                if centered {
+                    for a in 0..r {
+                        for b in a..r {
+                            let val = tri_buf[idx];
+                            idx += 1;
+                            h_slice[a * r + b] = val;
+                            h_slice[b * r + a] = val;
+                        }
+                    }
+                } else {
+                    for a in 0..r {
+                        for b in a..r {
+                            let val = tri_buf[idx] - c_bar[a] * c_bar[b];
+                            idx += 1;
+                            h_slice[a * r + b] = val;
+                            h_slice[b * r + a] = val;
+                        }
+                    }
+                }
+                if solve_spd_robust_into(&hess, &c_bar, &mut delta, &mut spd_scratch).is_err() {
                     return Err(IpwError::ConvexHullInfeasible {
                         max_imbalance: g_inf,
                     });
                 }
-            };
+                let dir_deriv = -dot(&c_bar, &delta)?;
+                if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                    return Err(IpwError::ConvexHullInfeasible {
+                        max_imbalance: g_inf,
+                    });
+                }
 
-            // Directional derivative g^T delta = -c_bar^T delta (must be < 0 for descent).
-            let dir_deriv = -dot(&c_bar, &delta)?;
-            if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
-                return Err(IpwError::ConvexHullInfeasible {
-                    max_imbalance: g_inf,
-                });
-            }
+                let mut alpha = 1.0_f64;
+                let c1 = 1e-4_f64;
+                let step_inf = inf_norm(&delta);
+                let l_eps = 16.0 * f64::EPSILON * (1.0 + l_val.abs());
+                let mut accepted = false;
+                let mut next_st = st;
+                for ls in 0..45 {
+                    z_cand.copy_from_slice(&z_tilde);
+                    axpy_unrolled4(&mut z_cand, alpha, &delta);
+                    let cst = eval_online_lse_chunk(
+                        &c_tilde_data,
+                        &log_q,
+                        &z_cand,
+                        r,
+                        &mut weights,
+                        &mut c_bar,
+                        &mut rescales,
+                    );
+                    if !cst.had_nan && cst.sum_exp.is_finite() && cst.sum_exp > 0.0 {
+                        let l_cand = cst.max_u + cst.sum_exp.ln();
+                        if l_cand.is_finite()
+                            && (l_cand <= l_val + c1 * alpha * dir_deriv
+                                || (ls == 0 && step_inf <= 1e-6 && l_cand <= l_val + l_eps))
+                        {
+                            l_val = l_cand;
+                            next_st = cst;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    alpha *= 0.5;
+                }
+                if !accepted {
+                    z_cand.copy_from_slice(&z_tilde);
+                    axpy_unrolled4(&mut z_cand, 1.0, &delta);
+                    let cst = eval_online_lse_chunk(
+                        &c_tilde_data,
+                        &log_q,
+                        &z_cand,
+                        r,
+                        &mut weights,
+                        &mut c_bar,
+                        &mut rescales,
+                    );
+                    if !cst.had_nan && cst.sum_exp.is_finite() && cst.sum_exp > 0.0 {
+                        let l_cand = cst.max_u + cst.sum_exp.ln();
+                        if l_cand.is_finite() && l_cand <= l_val + l_eps {
+                            l_val = l_cand;
+                            next_st = cst;
+                            accepted = true;
+                        }
+                    }
+                }
+                if !accepted {
+                    return Err(IpwError::ConvexHullInfeasible {
+                        max_imbalance: g_inf,
+                    });
+                }
 
-            // Armijo backtracking line search reusing `z_cand` and `u_buf`.
-            // Upon acceptance, `u_buf` already holds `log_q - C_tilde * z_cand` and `l_accepted`
-            // holds `L(z_cand)`, avoiding a second O(n_s * r) pass over `c_tilde`.
-            // Allow 16-ULP roundoff tolerance on tiny final Newton steps so floating-point
-            // quantization in large log-sum-exp sums never triggers false infeasibility.
-            let mut alpha = 1.0_f64;
-            let c1 = 1e-4_f64;
-            let step_inf = inf_norm(&delta);
-            let l_eps = 16.0 * f64::EPSILON * (1.0 + l_val.abs());
-            let mut l_accepted = f64::NAN;
-            let mut accepted = false;
-            for ls in 0..45 {
-                z_cand.copy_from_slice(&z_tilde);
-                axpy_unrolled4(&mut z_cand, alpha, &delta);
-                let l_cand = eval_dual_objective_only_into(&c_tilde, &log_q, &z_cand, &mut u_buf);
-                if l_cand.is_finite()
-                    && (l_cand <= l_val + c1 * alpha * dir_deriv
-                        || (ls == 0 && step_inf <= 1e-6 && l_cand <= l_val + l_eps))
-                {
-                    l_accepted = l_cand;
-                    accepted = true;
+                z_tilde.copy_from_slice(&z_cand);
+                norm_scale = 1.0 / next_st.sum_exp;
+                for cbv in c_bar.iter_mut() {
+                    *cbv *= norm_scale;
+                }
+                g_inf = inf_norm(&c_bar);
+                if g_inf <= config.tolerance {
+                    converged = true;
                     break;
                 }
-                alpha *= 0.5;
-            }
-            if !accepted {
-                // Retry full Newton step if objective change is within ULP noise and strictly reduces ||g||_inf.
-                z_cand.copy_from_slice(&z_tilde);
-                axpy_unrolled4(&mut z_cand, 1.0, &delta);
-                let l_cand = eval_dual_objective_only_into(&c_tilde, &log_q, &z_cand, &mut u_buf);
-                if l_cand.is_finite() && l_cand <= l_val + l_eps {
-                    l_accepted = l_cand;
-                    accepted = true;
+                let max_z = inf_norm(&z_tilde);
+                let max_w = norm_scale; // Since max(exp(u_i - max_u)) == 1.0.
+                if max_z > 500.0 || max_w > 1.0 - 1e-12 {
+                    return Err(IpwError::ConvexHullInfeasible {
+                        max_imbalance: g_inf,
+                    });
                 }
             }
-            if !accepted {
-                return Err(IpwError::ConvexHullInfeasible {
-                    max_imbalance: g_inf,
-                });
-            }
-
-            z_tilde.copy_from_slice(&z_cand);
-            l_val = l_accepted;
-            compute_weights_and_cbar_from_u_into(
-                &c_tilde,
-                &u_buf,
-                l_val,
-                &mut weights,
-                &mut c_bar,
-                &mut thread_cbar_scratch,
-            );
-            g_inf = inf_norm(&c_bar);
-
-            if g_inf <= config.tolerance {
-                converged = true;
-                break;
-            }
-
-            let max_z = inf_norm(&z_tilde);
-            let max_w = weights.iter().copied().fold(0.0_f64, f64::max);
-            if max_z > 500.0 || max_w > 1.0 - 1e-12 {
-                return Err(IpwError::ConvexHullInfeasible {
-                    max_imbalance: g_inf,
-                });
-            }
         }
-    }
+
+        for wv in weights.iter_mut() {
+            *wv *= norm_scale;
+        }
+        Ok(())
+    } else {
+        let chunk_rows = n_s.div_ceil(n_threads);
+        let active_threads = n_s.div_ceil(chunk_rows);
+        let shared = (
+            Mutex::new(EbalPoolShared {
+                generation: 0,
+                done_count: 0,
+                cmd: EbalCmd::Idle,
+                z: vec![0.0_f64; r],
+                c_bar: vec![0.0_f64; r],
+                norm_scales: vec![1.0_f64; active_threads],
+                chunk_stats: vec![
+                    EbalChunkStats {
+                        max_u: f64::NEG_INFINITY,
+                        sum_exp: 0.0,
+                        had_nan: false,
+                    };
+                    active_threads
+                ],
+                chunk_cb: vec![vec![0.0_f64; r]; active_threads],
+                chunk_tri: vec![vec![0.0_f64; tri_len]; active_threads],
+            }),
+            Condvar::new(),
+        );
+        let c_all = c_tilde_data.as_slice();
+        let lq_all = log_q.as_slice();
+
+        thread::scope(|s| {
+            let main_take = chunk_rows.min(n_s);
+            let (main_w, mut rest_w) = weights.split_at_mut(main_take);
+            let main_c = &c_all[..main_take * r];
+            let main_lq = &lq_all[..main_take];
+
+            let mut workers = Vec::with_capacity(active_threads.saturating_sub(1));
+            let mut start = main_take;
+            for tid in 1..active_threads {
+                let take = chunk_rows.min(n_s - start);
+                let (w_chunk, tail_w) = rest_w.split_at_mut(take);
+                rest_w = tail_w;
+                let sub_c = &c_all[start * r..(start + take) * r];
+                let sub_lq = &lq_all[start..start + take];
+                let shared_ref = &shared;
+                workers.push(s.spawn(move || {
+                    let mut my_gen = 0usize;
+                    let mut z_loc = vec![0.0_f64; r];
+                    let mut cb_loc = vec![0.0_f64; r];
+                    let mut cb_in = vec![0.0_f64; r];
+                    let mut diff_loc = vec![0.0_f64; r];
+                    let mut sq_loc = vec![0.0_f64; sq_len];
+                    let mut tri_loc = vec![0.0_f64; tri_len];
+                    let mut rescales = Vec::with_capacity(64);
+                    loop {
+                        let (cmd, norm_sc) = {
+                            let (mtx, cvar) = shared_ref;
+                            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.generation == my_gen {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            my_gen = st.generation;
+                            let cmd = st.cmd;
+                            match cmd {
+                                EbalCmd::EvalObjAndCbar => z_loc.copy_from_slice(&st.z),
+                                EbalCmd::EvalHessian { .. } => cb_in.copy_from_slice(&st.c_bar),
+                                _ => {}
+                            }
+                            (cmd, st.norm_scales[tid])
+                        };
+                        match cmd {
+                            EbalCmd::Idle => {}
+                            EbalCmd::Done => break,
+                            EbalCmd::EvalObjAndCbar => {
+                                let cs = eval_online_lse_chunk(
+                                    sub_c,
+                                    sub_lq,
+                                    &z_loc,
+                                    r,
+                                    w_chunk,
+                                    &mut cb_loc,
+                                    &mut rescales,
+                                );
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.chunk_stats[tid] = cs;
+                                st.chunk_cb[tid].copy_from_slice(&cb_loc);
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                            EbalCmd::EvalHessian { centered } => {
+                                eval_ebal_hessian_chunk(
+                                    sub_c,
+                                    w_chunk,
+                                    &cb_in,
+                                    r,
+                                    centered,
+                                    norm_sc,
+                                    &mut diff_loc,
+                                    &mut sq_loc,
+                                    &mut tri_loc,
+                                );
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.chunk_tri[tid].copy_from_slice(&tri_loc);
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                            EbalCmd::NormalizeWeights => {
+                                for wv in w_chunk.iter_mut() {
+                                    *wv *= norm_sc;
+                                }
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                        }
+                    }
+                }));
+                start += take;
+            }
+
+            let mut main_cb = vec![0.0_f64; r];
+            let mut main_diff = vec![0.0_f64; r];
+            let mut main_sq = vec![0.0_f64; sq_len];
+            let mut main_tri = vec![0.0_f64; tri_len];
+            let mut main_rescales = Vec::with_capacity(64);
+            let mut norm_scales = vec![1.0_f64; active_threads];
+
+            let eval_obj_all = |z_vec: &[f64],
+                                main_w_ref: &mut [f64],
+                                main_cb_ref: &mut [f64],
+                                main_res_ref: &mut Vec<(usize, f64)>,
+                                cb_out: &mut [f64],
+                                ns_out: &mut [f64]|
+             -> Result<(f64, f64)> {
+                {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    st.z.copy_from_slice(z_vec);
+                    st.cmd = EbalCmd::EvalObjAndCbar;
+                    st.done_count = 0;
+                    st.generation += 1;
+                    cvar.notify_all();
+                }
+                let cs0 = eval_online_lse_chunk(
+                    main_c,
+                    main_lq,
+                    z_vec,
+                    r,
+                    main_w_ref,
+                    main_cb_ref,
+                    main_res_ref,
+                );
+                let (global_max, sum_exp) = {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.done_count < active_threads - 1 {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.chunk_stats[0] = cs0;
+                    st.chunk_cb[0].copy_from_slice(main_cb_ref);
+                    if st.chunk_stats.iter().any(|c| c.had_nan) {
+                        return Err(IpwError::NonFiniteValue {
+                            context: "ebal::eval_dual u_i".to_string(),
+                            index: None,
+                        });
+                    }
+                    let gm = st
+                        .chunk_stats
+                        .iter()
+                        .map(|c| c.max_u)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let mut s_acc = NeumaierAccumulator::new();
+                    cb_out.fill(0.0);
+                    for (tid, ns_slot) in ns_out.iter_mut().enumerate().take(active_threads) {
+                        let cst = st.chunk_stats[tid];
+                        let sc = if cst.max_u.is_finite() {
+                            (cst.max_u - gm).exp()
+                        } else {
+                            0.0
+                        };
+                        *ns_slot = sc;
+                        s_acc.add(cst.sum_exp * sc);
+                        axpy_unrolled4(cb_out, sc, &st.chunk_cb[tid]);
+                    }
+                    (gm, s_acc.finish())
+                };
+                if !sum_exp.is_finite() || sum_exp <= 0.0 {
+                    return Err(IpwError::ConvexHullInfeasible {
+                        max_imbalance: f64::INFINITY,
+                    });
+                }
+                let inv_s = 1.0 / sum_exp;
+                for sc in ns_out.iter_mut() {
+                    *sc *= inv_s;
+                }
+                for cbv in cb_out.iter_mut() {
+                    *cbv *= inv_s;
+                }
+                Ok((global_max + sum_exp.ln(), inv_s))
+            };
+
+            let mut master_res: Result<()> = (|| {
+                let (lv0, inv_s0) = eval_obj_all(
+                    &z_tilde,
+                    main_w,
+                    &mut main_cb,
+                    &mut main_rescales,
+                    &mut c_bar,
+                    &mut norm_scales,
+                )?;
+                let _ = inv_s0;
+                l_val = lv0;
+                g_inf = inf_norm(&c_bar);
+                converged = g_inf <= config.tolerance;
+
+                if !converged {
+                    for iter in 1..=config.max_iter {
+                        iterations = iter;
+                        let centered = g_inf > 1.0;
+                        {
+                            let (mtx, cvar) = &shared;
+                            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            st.c_bar.copy_from_slice(&c_bar);
+                            st.norm_scales.copy_from_slice(&norm_scales);
+                            st.cmd = EbalCmd::EvalHessian { centered };
+                            st.done_count = 0;
+                            st.generation += 1;
+                            cvar.notify_all();
+                        }
+                        eval_ebal_hessian_chunk(
+                            main_c,
+                            main_w,
+                            &c_bar,
+                            r,
+                            centered,
+                            norm_scales[0],
+                            &mut main_diff,
+                            &mut main_sq,
+                            &mut main_tri,
+                        );
+                        {
+                            let (mtx, cvar) = &shared;
+                            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.done_count < active_threads - 1 {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            tri_total.copy_from_slice(&main_tri);
+                            for tid in 1..active_threads {
+                                axpy_unrolled4(&mut tri_total, 1.0, &st.chunk_tri[tid]);
+                            }
+                        }
+                        let h_slice = hess.as_mut_slice();
+                        let mut idx = 0usize;
+                        if centered {
+                            for a in 0..r {
+                                for b in a..r {
+                                    let val = tri_total[idx];
+                                    idx += 1;
+                                    h_slice[a * r + b] = val;
+                                    h_slice[b * r + a] = val;
+                                }
+                            }
+                        } else {
+                            for a in 0..r {
+                                for b in a..r {
+                                    let val = tri_total[idx] - c_bar[a] * c_bar[b];
+                                    idx += 1;
+                                    h_slice[a * r + b] = val;
+                                    h_slice[b * r + a] = val;
+                                }
+                            }
+                        }
+                        if solve_spd_robust_into(&hess, &c_bar, &mut delta, &mut spd_scratch)
+                            .is_err()
+                        {
+                            return Err(IpwError::ConvexHullInfeasible {
+                                max_imbalance: g_inf,
+                            });
+                        }
+                        let dir_deriv = -dot(&c_bar, &delta)?;
+                        if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                            return Err(IpwError::ConvexHullInfeasible {
+                                max_imbalance: g_inf,
+                            });
+                        }
+
+                        let mut alpha = 1.0_f64;
+                        let c1 = 1e-4_f64;
+                        let step_inf = inf_norm(&delta);
+                        let l_eps = 16.0 * f64::EPSILON * (1.0 + l_val.abs());
+                        let mut accepted = false;
+                        let mut next_lv = l_val;
+                        let mut next_inv_s = 0.0_f64;
+                        for ls in 0..45 {
+                            z_cand.copy_from_slice(&z_tilde);
+                            axpy_unrolled4(&mut z_cand, alpha, &delta);
+                            if let Ok((l_cand, inv_sc)) = eval_obj_all(
+                                &z_cand,
+                                main_w,
+                                &mut main_cb,
+                                &mut main_rescales,
+                                &mut c_bar,
+                                &mut norm_scales,
+                            ) {
+                                if l_cand.is_finite()
+                                    && (l_cand <= l_val + c1 * alpha * dir_deriv
+                                        || (ls == 0 && step_inf <= 1e-6 && l_cand <= l_val + l_eps))
+                                {
+                                    next_lv = l_cand;
+                                    next_inv_s = inv_sc;
+                                    accepted = true;
+                                    break;
+                                }
+                            }
+                            alpha *= 0.5;
+                        }
+                        if !accepted {
+                            z_cand.copy_from_slice(&z_tilde);
+                            axpy_unrolled4(&mut z_cand, 1.0, &delta);
+                            if let Ok((l_cand, inv_sc)) = eval_obj_all(
+                                &z_cand,
+                                main_w,
+                                &mut main_cb,
+                                &mut main_rescales,
+                                &mut c_bar,
+                                &mut norm_scales,
+                            ) {
+                                if l_cand.is_finite() && l_cand <= l_val + l_eps {
+                                    next_lv = l_cand;
+                                    next_inv_s = inv_sc;
+                                    accepted = true;
+                                }
+                            }
+                        }
+                        if !accepted {
+                            return Err(IpwError::ConvexHullInfeasible {
+                                max_imbalance: g_inf,
+                            });
+                        }
+
+                        z_tilde.copy_from_slice(&z_cand);
+                        l_val = next_lv;
+                        g_inf = inf_norm(&c_bar);
+                        if g_inf <= config.tolerance {
+                            converged = true;
+                            break;
+                        }
+                        let max_z = inf_norm(&z_tilde);
+                        if max_z > 500.0 || next_inv_s > 1.0 - 1e-12 {
+                            return Err(IpwError::ConvexHullInfeasible {
+                                max_imbalance: g_inf,
+                            });
+                        }
+                    }
+                }
+
+                // Finalize normalized weights in-place across all chunks once upon convergence.
+                {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    st.norm_scales.copy_from_slice(&norm_scales);
+                    st.cmd = EbalCmd::NormalizeWeights;
+                    st.done_count = 0;
+                    st.generation += 1;
+                    cvar.notify_all();
+                }
+                let ns0 = norm_scales[0];
+                for wv in main_w.iter_mut() {
+                    *wv *= ns0;
+                }
+                let (mtx, cvar) = &shared;
+                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                while st.done_count < active_threads - 1 {
+                    st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })();
+
+            // Always shut down workers cleanly even if master exited early with Err.
+            {
+                let (mtx, cvar) = &shared;
+                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                st.cmd = EbalCmd::Done;
+                st.generation += 1;
+                cvar.notify_all();
+            }
+            for h in workers {
+                if h.join().is_err() && master_res.is_ok() {
+                    master_res = Err(IpwError::IoError {
+                        message: "worker thread panicked in ebal::solve_entropy_dual".to_string(),
+                    });
+                }
+            }
+            master_res
+        })
+    };
+    solve_outcome?;
 
     if !converged {
         let max_z = inf_norm(&z_tilde);
@@ -867,20 +1278,80 @@ fn solve_entropy_dual_internal(
         .map(|(&zt, &s)| zt / s)
         .collect();
 
-    // KL(w* || q) = sum_i w_i* (-c_tilde_i^T z_tilde - L(z_tilde)) = -c_bar^T z_tilde - L(z_tilde).
     let kl_divergence = (-dot(&c_bar, &z_tilde)? - l_val).max(0.0);
 
-    // Check raw imbalance across every original column in a single row-major compensated pass.
-    let mut wmean_accs = vec![NeumaierAccumulator::new(); r_raw];
-    for (i, &wi) in weights.iter().enumerate().take(n_s) {
-        let row = &src_slice[i * r_raw..(i + 1) * r_raw];
-        for (acc, &cij) in wmean_accs.iter_mut().zip(row.iter()) {
-            acc.add(wi * cij);
+    let w_means: Vec<f64> = if stat_threads == 1 {
+        let mut wmean_accs = vec![NeumaierAccumulator::new(); r_raw];
+        if let Some(idxs) = row_indices {
+            for (&ri, &wi) in idxs.iter().zip(weights.iter()) {
+                let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                for (acc, &cij) in wmean_accs.iter_mut().zip(row.iter()) {
+                    acc.add(wi * cij);
+                }
+            }
+        } else {
+            for (i, &wi) in weights.iter().enumerate().take(n_s) {
+                let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                for (acc, &cij) in wmean_accs.iter_mut().zip(row.iter()) {
+                    acc.add(wi * cij);
+                }
+            }
         }
-    }
+        wmean_accs
+            .into_iter()
+            .map(NeumaierAccumulator::finish)
+            .collect()
+    } else {
+        let chunk_rows = n_s.div_ceil(stat_threads);
+        let w_ref = weights.as_slice();
+        let parts: Vec<Vec<f64>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stat_threads);
+            for t in 0..stat_threads {
+                let start = t * chunk_rows;
+                if start >= n_s {
+                    break;
+                }
+                let end = (start + chunk_rows).min(n_s);
+                handles.push(s.spawn(move || {
+                    let mut accs = vec![NeumaierAccumulator::new(); r_raw];
+                    if let Some(idxs) = row_indices {
+                        for (&ri, &wi) in idxs[start..end].iter().zip(w_ref[start..end].iter()) {
+                            let row = &src_slice[ri * r_raw..(ri + 1) * r_raw];
+                            for (acc, &cij) in accs.iter_mut().zip(row.iter()) {
+                                acc.add(wi * cij);
+                            }
+                        }
+                    } else {
+                        for i in start..end {
+                            let wi = w_ref[i];
+                            let row = &src_slice[i * r_raw..(i + 1) * r_raw];
+                            for (acc, &cij) in accs.iter_mut().zip(row.iter()) {
+                                acc.add(wi * cij);
+                            }
+                        }
+                    }
+                    accs.into_iter().map(NeumaierAccumulator::finish).collect()
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.push(v);
+                }
+            }
+            out
+        });
+        let mut tot = vec![NeumaierAccumulator::new(); r_raw];
+        for p in parts {
+            for (acc, v) in tot.iter_mut().zip(p) {
+                acc.add(v);
+            }
+        }
+        tot.into_iter().map(NeumaierAccumulator::finish).collect()
+    };
+
     let mut max_raw_imbalance = 0.0_f64;
-    for (j, acc) in wmean_accs.into_iter().enumerate() {
-        let wmean = acc.finish();
+    for (j, wmean) in w_means.into_iter().enumerate() {
         let diff = (wmean - target_moments[j]).abs();
         if diff > max_raw_imbalance {
             max_raw_imbalance = diff;
@@ -916,8 +1387,13 @@ pub fn solve_entropy_dual(
     base_weights: Option<&[f64]>,
     config: &EntropyBalanceConfig,
 ) -> Result<DualSolveResult> {
-    let (res, _) =
-        solve_entropy_dual_internal(source_constraints, target_moments, base_weights, config)?;
+    let (res, _) = solve_entropy_dual_internal(
+        source_constraints,
+        None,
+        target_moments,
+        base_weights,
+        config,
+    )?;
     Ok(res)
 }
 
@@ -946,16 +1422,6 @@ fn expand_moments(x: &Matrix, order: MomentOrder) -> Result<Matrix> {
         }
     }
     Matrix::from_vec(n, r, data)
-}
-
-fn extract_rows_all_cols(mat: &Matrix, rows: &[usize]) -> Result<Matrix> {
-    let nr = rows.len();
-    let nc = mat.ncols();
-    let mut data = Vec::with_capacity(nr * nc);
-    for &r in rows {
-        data.extend_from_slice(mat.row(r)?);
-    }
-    Matrix::from_vec(nr, nc, data)
 }
 
 fn build_intercept_design(mat: &Matrix, rows: &[usize], cols: &[usize]) -> Result<Matrix> {
@@ -1017,13 +1483,28 @@ fn fit_zhao_percival_projection(
     if retained_cols.is_empty() {
         return Ok(vec![0.0_f64; n]);
     }
-    let design_arm = build_intercept_design(moments_all, arm_indices, retained_cols)?;
-    let y_centered: Vec<f64> = arm_indices.iter().map(|&i| y_all[i] - mu_arm).collect();
-    let gamma = match qr_ols(&design_arm, &y_centered, Some(arm_weights)) {
+    let y_shifted: Vec<f64> = y_all.iter().map(|&yi| yi - mu_arm).collect();
+    let is_all_cols = retained_cols.len() == moments_all.ncols()
+        && retained_cols.iter().enumerate().all(|(idx, &c)| idx == c);
+    let col_opt = if is_all_cols {
+        None
+    } else {
+        Some(retained_cols)
+    };
+    let gamma = match qr_ols_indexed(
+        moments_all,
+        &y_shifted,
+        arm_indices,
+        col_opt,
+        true,
+        Some(arm_weights),
+    ) {
         Ok(g) => g,
         Err(_) => {
             // Ridge-stabilized weighted normal equations fallback when extreme higher-moment
             // weights drive numerical rank below k.
+            let design_arm = build_intercept_design(moments_all, arm_indices, retained_cols)?;
+            let y_centered: Vec<f64> = arm_indices.iter().map(|&i| y_all[i] - mu_arm).collect();
             let k = design_arm.ncols();
             let mut xtwx = weighted_gram(&design_arm, arm_weights)?;
             let tr = (xtwx.trace().unwrap_or(1.0) / (k.max(1) as f64))
@@ -1051,9 +1532,7 @@ fn fit_zhao_percival_projection(
     let g0 = gamma[0];
     let slopes = &gamma[1..];
     let mut proj = vec![0.0_f64; n];
-    let is_identity_cols =
-        retained_cols.len() == m_cols && retained_cols.iter().enumerate().all(|(idx, &c)| idx == c);
-    if is_identity_cols {
+    if is_all_cols {
         for (i, slot) in proj.iter_mut().enumerate().take(n) {
             let row = &m_slice[i * m_cols..(i + 1) * m_cols];
             *slot = g0 + dot_unrolled4(row, slopes);
@@ -1099,7 +1578,12 @@ pub fn estimate_entropy_balance(
     let control_idx: Vec<usize> = (0..n).filter(|&i| d[i] == 0).collect();
     let all_idx: Vec<usize> = (0..n).collect();
 
-    let moments_all = expand_moments(data.x(), config.moment_order)?;
+    let owned_moments = if config.moment_order == MomentOrder::First {
+        None
+    } else {
+        Some(expand_moments(data.x(), config.moment_order)?)
+    };
+    let moments_all: &Matrix = owned_moments.as_ref().unwrap_or_else(|| data.x());
 
     let mut w_treated = vec![0.0_f64; n];
     let mut w_control = vec![0.0_f64; n];
@@ -1108,35 +1592,51 @@ pub fn estimate_entropy_balance(
     {
         Estimand::Att => {
             let wt_norm = normalize_subset_weights(bw, &treated_idx);
-            let target_m = weighted_column_means(&moments_all, &treated_idx, &wt_norm)?;
-            let c_ctrl = extract_rows_all_cols(&moments_all, &control_idx)?;
+            let target_m = weighted_column_means(moments_all, &treated_idx, &wt_norm)?;
             let ctrl_bw: Option<Vec<f64>> = bw.map(|w| control_idx.iter().map(|&i| w[i]).collect());
-            let (dual_c, ret_c) =
-                solve_entropy_dual_internal(&c_ctrl, &target_m, ctrl_bw.as_deref(), config)?;
+            let (dual_c, ret_c) = solve_entropy_dual_internal(
+                moments_all,
+                Some(&control_idx),
+                &target_m,
+                ctrl_bw.as_deref(),
+                config,
+            )?;
             let wc_norm = dual_c.weights.clone();
             (None, Some(dual_c), Vec::new(), ret_c, wt_norm, wc_norm)
         }
         Estimand::Atc => {
             let wc_norm = normalize_subset_weights(bw, &control_idx);
-            let target_m = weighted_column_means(&moments_all, &control_idx, &wc_norm)?;
-            let c_trt = extract_rows_all_cols(&moments_all, &treated_idx)?;
+            let target_m = weighted_column_means(moments_all, &control_idx, &wc_norm)?;
             let trt_bw: Option<Vec<f64>> = bw.map(|w| treated_idx.iter().map(|&i| w[i]).collect());
-            let (dual_t, ret_t) =
-                solve_entropy_dual_internal(&c_trt, &target_m, trt_bw.as_deref(), config)?;
+            let (dual_t, ret_t) = solve_entropy_dual_internal(
+                moments_all,
+                Some(&treated_idx),
+                &target_m,
+                trt_bw.as_deref(),
+                config,
+            )?;
             let wt_norm = dual_t.weights.clone();
             (Some(dual_t), None, ret_t, Vec::new(), wt_norm, wc_norm)
         }
         Estimand::Ate => {
             let w_all_norm = normalize_subset_weights(bw, &all_idx);
-            let target_m = weighted_column_means(&moments_all, &all_idx, &w_all_norm)?;
-            let c_trt = extract_rows_all_cols(&moments_all, &treated_idx)?;
-            let c_ctrl = extract_rows_all_cols(&moments_all, &control_idx)?;
+            let target_m = weighted_column_means(moments_all, &all_idx, &w_all_norm)?;
             let trt_bw: Option<Vec<f64>> = bw.map(|w| treated_idx.iter().map(|&i| w[i]).collect());
             let ctrl_bw: Option<Vec<f64>> = bw.map(|w| control_idx.iter().map(|&i| w[i]).collect());
-            let (dual_t, ret_t) =
-                solve_entropy_dual_internal(&c_trt, &target_m, trt_bw.as_deref(), config)?;
-            let (dual_c, ret_c) =
-                solve_entropy_dual_internal(&c_ctrl, &target_m, ctrl_bw.as_deref(), config)?;
+            let (dual_t, ret_t) = solve_entropy_dual_internal(
+                moments_all,
+                Some(&treated_idx),
+                &target_m,
+                trt_bw.as_deref(),
+                config,
+            )?;
+            let (dual_c, ret_c) = solve_entropy_dual_internal(
+                moments_all,
+                Some(&control_idx),
+                &target_m,
+                ctrl_bw.as_deref(),
+                config,
+            )?;
             let wt_norm = dual_t.weights.clone();
             let wc_norm = dual_c.weights.clone();
             (Some(dual_t), Some(dual_c), ret_t, ret_c, wt_norm, wc_norm)
@@ -1175,7 +1675,7 @@ pub fn estimate_entropy_balance(
     let influence_function = match config.estimand {
         Estimand::Att => {
             let proj0 = fit_zhao_percival_projection(
-                &moments_all,
+                moments_all,
                 &ret_c_cols,
                 &control_idx,
                 &wc_arm,
@@ -1196,7 +1696,7 @@ pub fn estimate_entropy_balance(
         }
         Estimand::Atc => {
             let proj1 = fit_zhao_percival_projection(
-                &moments_all,
+                moments_all,
                 &ret_t_cols,
                 &treated_idx,
                 &wt_arm,
@@ -1218,7 +1718,7 @@ pub fn estimate_entropy_balance(
         Estimand::Ate => {
             let w_all_norm = normalize_subset_weights(bw, &all_idx);
             let proj1 = fit_zhao_percival_projection(
-                &moments_all,
+                moments_all,
                 &ret_t_cols,
                 &treated_idx,
                 &wt_arm,
@@ -1226,7 +1726,7 @@ pub fn estimate_entropy_balance(
                 mu1,
             )?;
             let proj0 = fit_zhao_percival_projection(
-                &moments_all,
+                moments_all,
                 &ret_c_cols,
                 &control_idx,
                 &wc_arm,

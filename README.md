@@ -1,47 +1,107 @@
 # ipw-rs
 
-**Causal health econometrics in pure base Rust — zero external dependencies, `#![forbid(unsafe_code)]`, strict IEEE-754 `f64` parity with Python (`statsmodels`/NumPy), R 4.6.2, and StataNow 19.5 SE.**
+**Causal health econometrics in pure base Rust — zero external dependencies, `#![forbid(unsafe_code)]`, strict IEEE-754 `f64` parity with Python (`statsmodels`/NumPy) and StataNow 19.5 SE.**
 
-`ipw-rs` implements the core observational causal-inference workflow on a single self-contained binary (`ipw`) and library crate (`ipw-core`):
+`ipw-rs` implements the full observational causal-inference workflow in a single self-contained binary (`ipw`) and zero-dependency library crate (`ipw-core`):
 
-- **Propensity score logistic MLE** with exact analytic Hessian, Armijo backtracking, Huber-White (HC0) sandwich SEs, ROC AUC (exact mid-rank Mann-Whitney $U$), Crump et al. (2009) optimal trimming, and quasi-complete separation guards.
+- **Propensity score logistic MLE** with exact analytic Hessian, Armijo backtracking line search, Huber-White (HC0) sandwich SEs, exact mid-rank ROC AUC, Crump et al. (2009) optimal overlap trimming, and quasi-complete separation guards.
 - **Horvitz-Thompson & Hajek IPW** for **ATE**, **ATT**, **ATC**, and **ATO** overlap weights (Li, Morgan & Zaslavsky, 2018) with exact stacked M-estimation sandwich standard errors.
-- **Robins, Rotnitzky & Zhao (1994) Doubly Robust AIPW** with exact semiparametric efficient influence function (EIF) SEs, misspecification-robust M-estimation SEs, linear OLS / logistic outcome models, and optional stratified $K$-fold cross-fitting (Chernozhukov et al., 2018).
+- **Robins, Rotnitzky & Zhao (1994) Doubly Robust AIPW** with exact semiparametric efficient influence function (EIF) SEs, misspecification-robust stacked M-estimation SEs, linear OLS / logistic outcome models, and optional stratified $K$-fold cross-fitting (Chernozhukov et al., 2018).
 - **Hainmueller (2012) Entropy Balancing** via an exact unconstrained standardized log-sum-exp dual Newton-Raphson solver, pivoted-QR collinearity pruning, convex-hull infeasibility detection, and Zhao & Percival (2017) doubly robust M-estimation SEs.
-- **Abadie & Imbens (2006, 2011, 2016) $k$-NN matching** (Mahalanobis, inverse-variance, Euclidean, propensity-score, and logit-PS metrics) with exact tie handling, linear bias correction, and analytic PATE/SATE/PATT/SATT/PATC/SATC and estimated-PS variance estimators.
+- **Abadie & Imbens (2006, 2011, 2016) $k$-NN matching** (`Mahalanobis`, `InverseVariance`, `Euclidean`, `PropensityScore`, and `PropensityLogit` metrics) with exact tie handling, linear bias correction, and analytic PATE/SATE/PATT/SATT/PATC/SATC and estimated-PS variance estimators.
 - **Pre/post balance diagnostics** following Austin (2009) and `cobalt::bal.tab`: fixed pre-adjustment Standardized Mean Differences (SMD), variance ratios, weighted two-sample Kolmogorov-Smirnov (KS) statistics, Kish effective sample sizes (ESS), and ASCII Love plots.
-- **Additional inference** (`ipw_core::inference`): cluster-robust influence-function SEs, wild multiplier and stratified pairs bootstrap, and Fisher permutation tests.
+- **Cluster, bootstrap & randomization inference** (`ipw_core::inference`): cluster-robust influence-function SEs, wild multiplier and stratified pairs bootstrap, and Fisher permutation tests.
 
-On the live fleet benchmark ($N = 100{,}000$, $p = 15$, 3 warm runs, measured `2026-12-29T10:16:33Z`), `ipw` ran the full causal suite in **135.95 ms** on `m5` (**4.97x** faster than R 4.6.2 on the same host), **142.56 ms** on `m4` (**3.43x** faster than Python/NumPy/`statsmodels` on the same host), and **210.84 ms** on `mm4` (**10.70x** faster than StataNow 19.5 SE on the same host). Across `parity.csv` ($N = 2{,}000$, 1,704–1,707 fields), `scale.csv` ($N = 100{,}000$, 15 key estimates), and real FY 2024 CMS/CDC cohorts, every numerical comparison passes the $10^{-9}$ parity gate — see [Live Measured Fleet Benchmarks](#live-measured-fleet-benchmarks) and [Numerical Parity & Verification](#numerical-parity--verification) for exact figures and provenance.
-
----
-
-## Why Pure Base Rust Matters
-
-Observational causal inference at census-tract or hospital-cohort scale ($N = 70{,}000\text{--}100{,}000+$, $p = 6\text{--}15$) spends its runtime in four places where interpreted stacks pay heavy overhead or silently lose numerical precision:
-
-1. **Iterative Newton-Raphson Hessians** ($\tilde{X}^\top W \tilde{X}$ for logistic MLE and weighted-covariance Hessians for entropy balancing duals).
-2. **Exact stacked M-estimation influence functions** requiring row-wise Jacobian projections, Householder QR outcome regressions, and compensated summation to avoid catastrophic cancellation at large $N$.
-3. **Nearest-neighbor matching and analytic Abadie-Imbens variance**, where naive bootstraps are inconsistent (Abadie & Imbens, 2008) and row-by-row sorting hits $O(N_1 N_0 p)$ bottlenecks.
-4. **Distribution-wide balance diagnostics**, especially weighted two-sample Kolmogorov-Smirnov statistics requiring tie-exact sorting across all $p$ covariates.
-
-`crates/ipw-core/Cargo.toml` leaves `[dependencies]` **completely empty**; `crates/ipw-cli/Cargo.toml` depends **only** on `ipw-core`. No `clap`, `serde`, `rand`, `rayon`, or native BLAS/LAPACK bindings are linked. All linear algebra (Cholesky, partial-pivoted LU, Householder and column-pivoted QR, Neumaier-Kahan compensated summation, Welford variance), special functions (Cody rational `erfc`, Acklam + Halley normal quantiles), CSV/JSON I/O, and deterministic PRNG (`Xoshiro256PlusPlus`) are written in safe Rust `std`:
-
-- **Reproducibility & auditability:** Fixed thread-index merge order across `std::thread::scope` workers guarantees deterministic floating-point reductions regardless of core count.
-- **Zero supply-chain or build friction:** Compiles cleanly on any host with `rustc` (`edition = "2021"`), no C toolchain, no Fortran/OpenBLAS version drift, and no Python virtual environment at runtime.
-- **Memory safety & explicit errors:** `#![forbid(unsafe_code)]` across both crates, `#![warn(missing_docs)]` in `ipw-core`, and zero `unwrap()`/`expect()` calls in library code — every numerical singularity, separation, or convex-hull infeasibility returns a typed `Result<T, IpwError>`.
+On the live fleet benchmark in [benchmarks/results.json](benchmarks/results.json) (`scale.csv`: $N = 100{,}000$, $p = 15$, 3 warm iterations, measured `2026-12-29T17:19:49Z`), `ipw` ran the full causal suite in **46.15 ms** median compute on `ms5` (18 threads, **3.41x** multi-core speedup), **77.77 ms** on `m4` (10 threads, **6.86x** faster compute than Python/NumPy/`statsmodels` on the same host), and **96.73 ms** on `mm4` (10 threads, **24.00x** faster compute than StataNow 19.5 SE on the same host). On `b1` ([benchmarks/parity_summary.json](benchmarks/parity_summary.json)), every field across `parity.csv` (1,704 fields), `scale.csv` (15 key estimates), and real FY 2024 CMS/CDC health cohorts (1,068 and 1,212 fields) passes the $10^{-9}$ parity gate.
 
 ---
 
-## Implemented Estimators & Mathematical Formulation
+## Why Pure Base Rust Matters for Applied Researchers
 
-Complete derivations, Jacobian blocks, tie rules, and numerical algorithms are documented in [docs/MATH_SPEC.md](docs/MATH_SPEC.md).
+Observational health-econometrics pipelines at U.S. census-tract ($N = 70{,}000\text{--}100{,}000+$) or hospital-cohort scale spend their wall-clock budget in four operations where interpreted statistical stacks incur heavy overhead or silently diverge in floating-point details:
 
-Let $\{(Y_i, D_i, X_i)\}_{i=1}^N$ be i.i.d. observations with $Y_i \in \mathbb{R}$, $D_i \in \{0, 1\}$, $X_i \in \mathbb{R}^p$, augmented design $\tilde{x}_i^\top = (1, x_i^\top) \in \mathbb{R}^{k}$ ($k = p + 1$ with intercept), $\mathcal{T} = \{i : D_i = 1\}$ ($N_1 = |\mathcal{T}|$), $\mathcal{C} = \{i : D_i = 0\}$ ($N_0 = |\mathcal{C}|$), and propensity score $e(x) = \Pr(D = 1 \mid X = x)$.
+1. **Iterative Newton-Raphson Hessians** ($\tilde{X}^\top W \tilde{X}$ in logistic MLE and weighted-covariance Hessians in entropy-balancing duals).
+2. **Stacked M-estimation influence functions**, which combine row-wise Jacobian projections, Householder QR outcome regressions, and compensated summation to avoid catastrophic cancellation at large $N$.
+3. **Nearest-neighbor matching and analytic Abadie-Imbens variance**, where the naive bootstrap is inconsistent for fixed-$M$ matching (Abadie & Imbens, 2008) and pairwise/sorted distance passes dominate runtime.
+4. **Distribution-wide balance diagnostics**, especially tie-exact weighted two-sample Kolmogorov-Smirnov statistics across all $p$ covariates.
 
-### 1. Weighted Average Treatment Effect (WATE) Framework
+`crates/ipw-core/Cargo.toml` leaves `[dependencies]` **completely empty**; `crates/ipw-cli/Cargo.toml` depends **only** on `ipw-core`. No `clap`, `serde`, `rand`, `rayon`, or external BLAS/LAPACK bindings are linked. All linear algebra (Cholesky, partial-pivoted LU, Householder and column-pivoted QR, Neumaier-Kahan compensated summation, Welford variance), special functions (Cody rational `erfc`, Acklam + Halley normal quantiles), streaming CSV/JSON I/O, and deterministic PRNG (`Xoshiro256PlusPlus`) live in safe Rust `std`:
 
-Following Li, Morgan & Zaslavsky (2018), all weighting estimands share a tilting function $h(x)$:
+- **Bit-reproducible parallelism:** Fixed thread-index reduction order across `std::thread::scope` workers guarantees deterministic outputs regardless of core count.
+- **Zero supply-chain or runtime drift:** Builds on any machine with `rustc` (`edition = "2021"`), with no C/Fortran toolchain, no OpenBLAS thread contention, and no Conda/virtualenv dependency at deployment time.
+- **Memory safety & explicit error handling:** `#![forbid(unsafe_code)]` across both crates, `#![warn(missing_docs)]` in `ipw-core`, and zero `unwrap()`/`expect()` calls in library code — singularities, quasi-complete separation, and convex-hull infeasibilities return typed `Result<T, IpwError>`.
+
+---
+
+## Live Measured Fleet Benchmarks
+
+Every figure in the two tables immediately below is taken verbatim from [benchmarks/results.json](benchmarks/results.json) (`measured_at_utc: "2026-12-29T17:19:49Z"`, deterministic cohort `scale.csv`: $N = 100{,}000$, $N_1 = 42{,}026$, $N_0 = 57{,}974$, $p = 15$, 3 warm iterations).
+
+> **Honest completeness note on `benchmarks/results.json`:** In the `2026-12-29T17:19:49Z` sweep, `engines.rust_b1`, `engines.rust_parity`, `engines.r_m5`, and `engines.rust_m5` are `null`, and the top-level `cross_arch`, `parity`, and `speedups` maps are `{}`. Per `diagnostics.r_rc = -1` (`diagnostics.r_err`), syncing the staging tree to `m5` failed during `rsync` (`open (2) in /Users/ratna: No such file or directory` on `.linalg.rs.*`), so neither R 4.6.2 nor Rust on `m5` ran in that sweep. Same-host `b1` Rust vs. Python timings and peak RSS are therefore reported separately from [benchmarks/parity_summary.json](benchmarks/parity_summary.json); no missing field in `results.json` has been invented or backfilled.
+
+### Scale Benchmark ($N = 100{,}000$, $p = 15$, 3 warm runs — `benchmarks/results.json`)
+
+| Engine | Host | Threads / Version | Median Compute (ms) | Median End-to-End (ms) | Cold Compute / E2E (ms) | Warm Compute Runs (ms) | Same-Host Speedup vs Rust |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | ---: |
+| **Rust (`ipw` 0.1.0)** | `ms5` | 18 threads (1T: `157.27 ms`, **3.41x**) | **46.15** | 86.95 | `51.78` / `90.91` | `[49.42, 46.15, 46.06]` | — |
+| **Rust (`ipw` 0.1.0)** | `m4` | 10 threads (1T: `196.10 ms`, **2.52x**) | **77.77** | 133.09 | `74.50` / `122.16` | `[80.09, 77.77, 77.04]` | baseline (`m4`) |
+| **Rust (`ipw` 0.1.0)** | `mm4` | 10 threads (1T: `199.74 ms`, **2.06x**) | **96.73** | 144.71 | `97.69` / `148.15` | `[98.16, 96.73, 96.66]` | baseline (`mm4`) |
+| **Python / NumPy / statsmodels** | `m4` | Py 3.12.13, NumPy 2.6.0, sm 0.15.0 (RSS `567.36 MB`) | **533.61** | 545.92 | `527.82` / `551.21` | `[533.61, 546.80, 511.02]` | **6.86x** compute (**4.10x** e2e) |
+| **StataNow 19.5 SE** | `mm4` | StataNow 19.5 SE (`scale_load_ms: 497.00`) | **2,322.00** | 2,819.00 | — | `[2319.00, 2322.00, 2392.00]` | **24.00x** compute (**19.48x** e2e) |
+| **Python / NumPy / statsmodels** | `b1` | Py 3.12.3, NumPy 2.6.0, sm 0.15.0 (RSS `415.22 MB`) | **5,041.35** | 5,155.67 | `4812.21` / `4865.46` | `[5041.35, 4720.98, 5589.19]` | `rust_b1` is `null` in `results.json` |
+| **Rust / R 4.6.2** | `m5` | `null` (`r_rc = -1` rsync staging error) | — | — | — | — | skipped in `results.json` |
+
+### Stage-by-Stage Median Timing Breakdown ($N = 100{,}000$, $p = 15$, ms — `benchmarks/results.json`)
+
+| Stage | `rust_ms5` (18T) | `rust_m4` (10T) | `rust_mm4` (10T) | `python_m4` | `python_b1` | `py_m4 / rust_m4` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CSV Load (`load_ms`) | 39.29 | 56.05 | 47.92 | 12.30 | 97.32 | **0.22x** |
+| Propensity MLE (`ps_mle_ms`) | 7.64 | 13.78 | 20.36 | 43.06 | 568.09 | **3.12x** |
+| IPW Suite (`ipw_ms`) | 2.91 | 4.23 | 4.33 | 7.04 | 102.49 | **1.67x** |
+| AIPW Suite (`aipw_ms`) | 7.73 | 12.01 | 14.33 | 25.82 | 418.26 | **2.15x** |
+| Entropy Balancing (`ebal_ms`) | 14.96 | 23.95 | 31.76 | 53.87 | 1,211.96 | **2.25x** |
+| Matching (`matching_ms`, 1D PS) | 5.91 | 9.42 | 10.56 | 76.11 | 369.28 | **8.08x** |
+| Balance Diagnostics (`balance_ms`) | 7.15 | 14.38 | 15.32 | 311.41 | 2,539.52 | **21.66x** |
+
+*Note: `stata_mm4` reports aggregate `scale_load_ms = 497.00 ms` and `scale_ms_median = 2,322.00 ms` without per-stage medians in `results.json`. At $N > 10{,}000$, `ipw bench` uses 1D propensity-score matching by default unless `--mahalanobis` is passed.*
+
+### Single-Run Dataset Timings (`benchmarks/results.json`)
+
+For the smaller parity and empirical datasets, `benchmarks/results.json` records compute elapsed times for `python_b1`, `python_m4`, and `stata_mm4` (`rust_parity` and `rust_b1` are `null`):
+
+- `parity.csv` ($2{,}000 \times 15$, full suite with Mahalanobis matching): `python_m4` `191.83 ms`, `stata_mm4` `294.00 ms` (`184.00 ms` load; official built-in `teffects` suite `1,421.00 ms`), `python_b1` `1,168.89 ms`.
+- `real_cms_hrrp.csv` ($9{,}573 \times 6$, full suite with Mahalanobis matching): `python_m4` `1,443.71 ms`, `stata_mm4` `4,724.00 ms`, `python_b1` `6,113.27 ms`.
+- `real_cdc_places_usaleep.csv` ($1{,}380 \times 9$, full suite with Mahalanobis matching): `stata_mm4` `142.00 ms`, `python_m4` `252.92 ms`, `python_b1` `592.07 ms`.
+
+### Same-Host `b1` Rust vs. Python Comparison & Peak RSS (`benchmarks/parity_summary.json`)
+
+Measured separately on `b1` by `benchmarks/compare_parity.py` (Rust `target/release/ipw` vs. Python `3.12.3` / NumPy `2.6.0` / statsmodels `0.15.0`):
+
+| Dataset | Size ($N \times p$) | Rust Compute (ms) | Python Compute (ms) | Compute Speedup | Rust Peak RSS (MB) | Python Peak RSS (MB) | Parity Fields | `max_abs_diff` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `parity.csv` (full suite + Mahalanobis) | $2{,}000 \times 15$ | 93.26 | 720.45 | **7.72x** | 14.88 | 236.31 | 1,704 / 1,704 PASS | `4.55e-13` |
+| `scale.csv` (median 3 warm runs) | $100{,}000 \times 15$ | 448.74 | 5,275.65 | **11.76x** | 198.13 | 410.59 | 15 / 15 PASS | `8.88e-16` |
+| `real_cms_hrrp.csv` (FY 2024 CMS SNF) | $9{,}573 \times 6$ | 149.85 | 3,915.46 | **26.13x** | 15.25 | 586.90 | 1,068 / 1,068 PASS | `6.17e-11` |
+| `real_cdc_places_usaleep.csv` (CDC Tracts) | $1{,}380 \times 9$ | 16.38 | 390.56 | **23.84x** | 15.25 | 221.49 | 1,212 / 1,212 PASS | `1.49e-12` |
+
+### Real Empirical Health-Economics Cohorts (`benchmarks/results.json`)
+
+Exact agency provenance and schemas are documented in [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md). Raw CSVs $> 500\text{ KB}$ are gitignored (`benchmarks/data/*.csv`). Estimates below are recorded verbatim in `benchmarks/results.json` (and verified within $6.17 \times 10^{-11}$ on CMS and $1.49 \times 10^{-12}$ on CDC against Rust in `benchmarks/parity_summary.json`):
+
+- **CMS Medicare Post-Acute Care SNF Cohort (`real_cms_hrrp.csv`, FY 2024):** $N = 9{,}573$ providers ($N_1 = 4{,}875$, $N_0 = 4{,}698$), $p = 6$ case-mix/volume/markup covariates; treatment = high dual-eligible share ($\ge$ median), outcome = log standardized Medicare payment per stay. Strong selection yields PS ROC AUC `0.8890` (McFadden $R^2 = 0.3960$) and pre-weighting $\max |\text{SMD}| = 1.1958$. Under IPW ATE (`-0.011687`, SE `0.015976`), $\max |\text{SMD}|$ remains `0.1531` and treated ESS drops to `438.0`; under IPW ATT (`+0.031063`, SE `0.008552`), control ESS drops to `365.0`. By contrast, **ATO overlap weighting** achieves $\max |\text{SMD}| = 4.41 \times 10^{-15}$ with ESS `2,573.7 / 2,601.9` (`+0.000413`, SE `0.001835`), matching **AIPW ATO** (`+0.000389`, EIF SE `0.001841`), while **AIPW ATE** estimates `+0.003405` (EIF SE `0.004491`) and **first-moment EBal ATT** estimates `-0.009803` (M-est SE `0.004330`, control ESS `239.8`, $\max |\text{SMD}| = 5.32 \times 10^{-14}$).
+- **CDC PLACES + ACS + USALEEP Census-Tract Cohort (`real_cdc_places_usaleep.csv`):** $N = 1{,}380$ census tracts ($N_1 = 691$, $N_0 = 689$), $p = 9$ SDOH covariates; treatment = high poverty (`POV150` $\ge$ median), outcome = life expectancy at birth (`le_birth_yr`). Severe positivity pressure yields PS ROC AUC `0.9266` (McFadden $R^2 = 0.5050$) and pre-weighting $\max |\text{SMD}| = 1.2740$. IPW ATE retains $\max |\text{SMD}| = 0.4126$ (`-1.919670` yrs, SE `0.320461`), IPW ATT control ESS collapses to `43.7` (`-1.061885` yrs, SE `0.468243`), first-moment EBal ATT control ESS drops to `15.4` (`-0.391002` yrs, SE `0.350609`, $\max |\text{SMD}| = 7.33 \times 10^{-15}$), and **second-moment EBal ATT** cleanly reports `Entropy balancing convex hull infeasible`. **ATO** preserves balanced ESS `294.9 / 305.5` with $\max |\text{SMD}| = 6.79 \times 10^{-16}$ (`-1.265090` yrs, SE `0.242835`; **AIPW ATO** `-1.324959` yrs, EIF SE `0.251343`).
+
+---
+
+## Mathematical Formulation & Implemented Estimators
+
+Complete finite-sample derivations, Jacobian blocks, tie rules, and numerical algorithms are given in [docs/MATH_SPEC.md](docs/MATH_SPEC.md) (and an applied user guide in [docs/PHD_GUIDE.md](docs/PHD_GUIDE.md)).
+
+Let $\{(Y_i, D_i, X_i)\}_{i=1}^N$ be an observational sample with $Y_i \in \mathbb{R}$, $D_i \in \{0, 1\}$, $X_i \in \mathbb{R}^p$, augmented design $\tilde{x}_i^\top = (1, x_i^\top) \in \mathbb{R}^{k}$ ($k = p + 1$ with intercept), $\mathcal{T} = \{i : D_i = 1\}$ ($N_1 = |\mathcal{T}|$), $\mathcal{C} = \{i : D_i = 0\}$ ($N_0 = |\mathcal{C}|$), and propensity score $e(x) = \Pr(D = 1 \mid X = x)$.
+
+### 1. Weighted Average Treatment Effect (WATE) Class
+
+Following **Li, Morgan & Zaslavsky (2018, JASA)**, all propensity-weighting estimands share a tilting function $h(x)$:
 
 $$\tau_h = \frac{\mathbb{E}\big[h(X)\big(Y(1) - Y(0)\big)\big]}{\mathbb{E}[h(X)]}$$
 
@@ -58,11 +118,11 @@ With $\eta_i(\beta) = \tilde{x}_i^\top \beta$, $e_i(\beta) = \sigma(\eta_i)$, an
 
 $$\ell(\beta) = \sum_{i=1}^N \Big[D_i \eta_i - \log(1 + e^{\eta_i})\Big] - \frac{\lambda}{2}\beta^\top P \beta, \qquad g(\beta) = \tilde{X}^\top(D - e) - \lambda P\beta, \qquad I(\beta) = -H(\beta) = \tilde{X}^\top W \tilde{X} + \lambda P$$
 
-where $W = \operatorname{diag}(e_i(1-e_i))$. Both $\sigma(\eta)$ and softplus $\log(1+e^\eta)$ are evaluated branch-wise to prevent overflow. Newton-Raphson solves $I(\beta)\Delta\beta = g(\beta)$ via Cholesky (with Levenberg-Marquardt damping / LU fallback) and Armijo backtracking until $\|\alpha\Delta\beta\|_\infty \le 10^{-12}$, $\|g\|_\infty \le 10^{-11}$, and relative log-likelihood change $\le 10^{-13}$. Reports model-based SEs ($\sqrt{[I(\hat{\beta})^{-1}]_{jj}}$, exact parity with R `glm` and `statsmodels.Logit`), Huber-White HC0 SEs, McFadden $R^2$, AIC/BIC, Brier score, and exact mid-rank ROC AUC. Supports `TrimPolicy::{None, Clip, Drop, CrumpOptimal}` and detects quasi-complete separation.
+where $W = \operatorname{diag}(e_i(1-e_i))$. Both $\sigma(\eta)$ and softplus $\log(1+e^\eta)$ are evaluated branch-wise to prevent overflow. Newton-Raphson solves $I(\beta)\Delta\beta = g(\beta)$ via Cholesky (with Levenberg-Marquardt damping / LU fallback) and Armijo backtracking until $\|\alpha\Delta\beta\|_\infty \le 10^{-12}$, $\|g\|_\infty \le 10^{-11}$, and relative log-likelihood change $\le 10^{-13}$. Reports model-based SEs ($\sqrt{[I(\hat{\beta})^{-1}]_{jj}}$, matching R `glm` and `statsmodels.Logit`), Huber-White HC0 SEs, McFadden $R^2$, AIC/BIC, Brier score, and exact mid-rank ROC AUC. Supports `TrimPolicy::{None, Clip, Drop, CrumpOptimal}` and detects quasi-complete separation.
 
 ### 3. Horvitz-Thompson & Hajek IPW (`ipw.rs`)
 
-Hajek (self-normalized) and Horvitz-Thompson estimators are supported across ATE, ATT, ATC, and ATO:
+Both Hajek (self-normalized) and Horvitz-Thompson estimators are implemented for ATE, ATT, ATC, and ATO:
 
 $$\hat{\tau}_{\text{Hajek}} = \frac{\sum_i w_{1,i} Y_i}{\sum_i w_{1,i}} - \frac{\sum_i w_{0,i} Y_i}{\sum_i w_{0,i}}$$
 
@@ -70,7 +130,7 @@ Primary standard errors use the exact stacked M-estimation sandwich influence fu
 
 $$\phi_{\tau, i}^{\text{Hajek}} = \frac{w_{1,i}(Y_i - \hat{\mu}_1)}{\bar{w}_1} - \frac{w_{0,i}(Y_i - \hat{\mu}_0)}{\bar{w}_0} + \left(\frac{H_{1\beta}}{\bar{w}_1} - \frac{H_{0\beta}}{\bar{w}_0}\right) J_{\beta\beta}^{-1} (D_i - \hat{e}_i)\tilde{x}_i, \qquad \widehat{\operatorname{Var}}_{\text{M-est}}(\hat{\tau}) = \frac{1}{N^2}\sum_{i=1}^N \phi_{\tau, i}^2$$
 
-Conservative fixed-weight (known-PS) SEs are reported alongside M-estimation SEs. For unpenalized logistic MLE with an intercept, **Theorem 3 of Li, Morgan & Zaslavsky (2018)** implies $\sum_i D_i(1-\hat{e}_i)\tilde{x}_i - \sum_i (1-D_i)\hat{e}_i\tilde{x}_i = \mathbf{0}$, so ATO achieves exact finite-sample mean balance ($\sim 10^{-16}$) on every covariate in $\tilde{X}$.
+Conservative fixed-weight SEs are reported alongside M-estimation SEs. Under unpenalized logistic MLE with an intercept, **Theorem 3 of Li, Morgan & Zaslavsky (2018)** implies $\sum_i D_i(1-\hat{e}_i)\tilde{x}_i - \sum_i (1-D_i)\hat{e}_i\tilde{x}_i = \mathbf{0}$, so ATO achieves exact finite-sample mean balance ($\sim 10^{-16}$) on every covariate in $\tilde{X}$.
 
 ### 4. Robins, Rotnitzky & Zhao (1994) Doubly Robust AIPW (`aipw.rs`)
 
@@ -94,142 +154,23 @@ Supports `MomentOrder::{First, Second, Third}` with automatic pivoted-QR pruning
 
 ### 6. Abadie & Imbens (2006, 2011, 2016) $k$-NN Matching (`matching.rs`)
 
-Supports matching with replacement using `Mahalanobis` (Cholesky pre-whitened full sample covariance $S_X$), `InverseVariance`, `Euclidean`, `PropensityScore`, and `PropensityLogit` metrics, optional calipers, and tie-inclusive match sets $\mathcal{J}_M(i)$ with multiplicities $K_M(i)$ and $K_M^{(2)}(i)$. When `bias_adjust` is enabled (`UnweightedArm` or `MatchCountWeighted`), opposite-arm imputations add the linear regression correction $(x_i - x_j)^\top \hat{\gamma}_{a,1}$ (Abadie & Imbens, 2011).
+Supports matching with replacement using `Mahalanobis` (Cholesky pre-whitened full sample covariance $S_X$), `InverseVariance`, `Euclidean`, `PropensityScore`, and `PropensityLogit` metrics, optional calipers, and tie-inclusive match sets $\mathcal{J}_M(i)$ with multiplicities $K_M(i)$ and $K_M^{(2)}(i)$. When `bias_adjust` is enabled (`UnweightedArm` or `MatchCountWeighted`), opposite-arm imputations add the linear regression correction $(x_i - x_j)^\top \hat{\gamma}_{a,1}$ (**Abadie & Imbens, 2011, JBES**).
 
-With within-arm conditional variance $\hat{\sigma}^2(x_i, D_i) = \frac{|\mathcal{L}_J(i)|}{|\mathcal{L}_J(i)| + 1}\big(Y_i - \bar{Y}_{\mathcal{L}_J(i)}\big)^2$, the tie-exact analytic population variances are:
+With within-arm conditional variance $\hat{\sigma}^2(x_i, D_i) = \frac{|\mathcal{L}_J(i)|}{|\mathcal{L}_J(i)| + 1}\big(Y_i - \bar{Y}_{\mathcal{L}_J(i)}\big)^2$, the tie-exact analytic population variances (**Abadie & Imbens, 2006, Econometrica**) are:
 
 $$\widehat{\operatorname{Var}}_{\text{PATE}} = \frac{1}{N_{\text{eff}}^2}\sum_{i \in \mathcal{I}} \Big[(\hat{\tau}_i - \hat{\tau}_{\text{ATE}})^2 + \big(K_M(i)^2 + 2K_M(i) - K_M^{(2)}(i)\big)\hat{\sigma}^2(x_i, D_i)\Big]$$
 
 $$\widehat{\operatorname{Var}}_{\text{PATT}} = \frac{1}{N_{1,\text{eff}}^2}\sum_{i \in \mathcal{T}\cap\mathcal{I}} (\hat{\tau}_i - \hat{\tau}_{\text{ATT}})^2 + \frac{1}{N_{1,\text{eff}}^2}\sum_{i \in \mathcal{C}} \big(K_M(i)^2 - K_M^{(2)}(i)\big)\hat{\sigma}^2(x_i, 0)$$
 
-Sample variances (`SATE`/`SATT`/`SATC`) and the Abadie & Imbens (2016) estimated-propensity-score variance adjustment (`se_ai_2016_ps`) are also reported.
+Sample variances (`SATE`/`SATT`/`SATC`) and the **Abadie & Imbens (2016, Econometrica)** estimated-propensity-score variance adjustment (`se_ai_2016_ps`) are also reported.
 
 ### 7. Balance Diagnostics (`balance.rs`)
 
-Standardizes both pre- and post-adjustment mean differences by the **fixed unweighted** denominator $s_{\text{denom}, j}$ (`Pooled` for ATE/ATO, `Treated` for ATT, `Control` for ATC, or optional `WeightedPooled`) per Austin (2009) and R `cobalt::bal.tab`:
+Standardizes both pre- and post-adjustment mean differences by the **fixed unweighted** denominator $s_{\text{denom}, j}$ (`Pooled` for ATE/ATO, `Treated` for ATT, `Control` for ATC, or optional `WeightedPooled`) per Austin (2009) and `cobalt::bal.tab`:
 
 $$\operatorname{SMD}_j^{\text{post}} = \frac{\bar{x}_{1,j}^{(w)} - \bar{x}_{0,j}^{(w)}}{s_{\text{denom}, j}}, \qquad s_{a,j}^{2,(w)} = \frac{\sum_i \tilde{w}_{a,i}(x_{ij} - \bar{x}_{a,j}^{(w)})^2}{1 - \sum_i \tilde{w}_{a,i}^2}, \qquad \operatorname{ESS}_a = \frac{(\sum_i w_{a,i})^2}{\sum_i w_{a,i}^2}$$
 
 Computes variance ratios, tie-exact weighted two-sample KS statistics ($O(N\log N)$), share balanced below `0.10` and `0.05`, and sorted ASCII Love plots.
-
----
-
-## Live Measured Fleet Benchmarks
-
-All numbers in the two tables immediately below come verbatim from [benchmarks/results.json](benchmarks/results.json) (`measured_at_utc: 2026-12-29T10:16:33Z`, deterministic cohort `scale.csv`: $N = 100{,}000$, $N_1 = 42{,}026$, $N_0 = 57{,}974$, $p = 15$, 3 warm iterations).
-
-> **Honest provenance note:** In `benchmarks/results.json`, `engines.rust_b1` and `engines.rust_parity` are `null`, and the top-level `cross_arch`, `parity`, and `speedups` maps are `{}`. Same-host `b1` Rust vs. Python timings and peak RSS are therefore reported separately from [benchmarks/parity_summary.json](benchmarks/parity_summary.json) below; no missing entry in `results.json` has been extrapolated or backfilled.
-
-### Scale Benchmark ($N = 100{,}000$, $p = 15$, 3 warm runs — `benchmarks/results.json`)
-
-| Engine | Host | Threads / Version | Median Compute (ms) | Median End-to-End (ms) | Warm Compute Runs (ms) | Same-Host Speedup vs Rust |
-| :--- | :--- | :--- | ---: | ---: | :--- | ---: |
-| **Rust (`ipw` 0.1.0)** | `m5` (Apple M5) | 10 threads | **135.95** | 182.54 | `[151.19, 135.95, 135.39]` | baseline (`m5`) |
-| **Rust (`ipw` 0.1.0)** | `m4` (Apple M4) | 10 threads | **142.56** | 189.59 | `[140.95, 142.56, 145.32]` | baseline (`m4`) |
-| **Rust (`ipw` 0.1.0)** | `ms5` (Apple Silicon) | 18 threads | **148.40** | 190.69 | `[122.60, 148.40, 155.25]` | — |
-| **Rust (`ipw` 0.1.0)** | `mm4` (Mac Mini M4) | 10 threads | **210.84** | 258.89 | `[210.84, 262.54, 151.80]` | baseline (`mm4`) |
-| **Python / NumPy / statsmodels** | `m4` (Apple M4) | Py 3.12.13, NumPy 2.6.0, sm 0.15.0 (RSS 565.56 MB) | **488.70** | 499.08 | `[489.34, 488.70, 483.30]` | **3.43x** compute (2.63x e2e) |
-| **R** | `m5` (Apple M5) | R 4.6.2 (2026-10-29) | **675.00** | — | `[668.00, 681.00, 675.00]` | **4.97x** compute |
-| **StataNow 19.5 SE** | `mm4` (Mac Mini M4) | StataNow 19.5 SE (load 486.00 ms) | **2,257.00** | 2,743.00 | `[2258.00, 2257.00, 2246.00]` | **10.70x** compute (10.60x e2e) |
-| **Python / NumPy / statsmodels** | `b1` (AMD Ryzen 7 6800H) | Py 3.12.3, NumPy 2.6.0, sm 0.15.0 (RSS 405.01 MB) | **4,170.15** | 4,243.94 | `[3706.02, 4410.37, 4170.15]` | `rust_b1` is `null` in `results.json` |
-
-### Stage-by-Stage Median Timing Breakdown ($N = 100{,}000$, $p = 15$, ms — `benchmarks/results.json`)
-
-| Stage | `rust_m5` (10T) | `rust_m4` (10T) | `rust_mm4` (10T) | `rust_ms5` (18T) | `python_m4` | `python_b1` | `stata_mm4` | `py_m4 / rust_m4` | `stata_mm4 / rust_mm4` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CSV Load (`load_ms`) | 44.79 | 47.03 | 50.37 | 46.42 | 10.38 | 76.16 | 486.00 | 0.22x | 9.65x |
-| Propensity MLE (`ps_mle_ms`) | 15.47 | 14.75 | 15.91 | 12.25 | 41.02 | 520.92 | 215.00 | 2.78x | 13.51x |
-| IPW Suite (`ipw_ms`) | 8.09 | 8.89 | 8.69 | 9.74 | 6.70 | 78.50 | 63.00 | 0.75x | 7.25x |
-| AIPW Suite (`aipw_ms`) | 24.08 | 25.67 | 27.92 | 31.74 | 25.00 | 542.25 | 159.00 | 0.97x | 5.69x |
-| Entropy Balancing (`ebal_ms`) | 37.36 | 39.12 | 43.84 | 38.91 | 52.16 | 975.69 | 277.00 | 1.33x | 6.32x |
-| Matching (`matching_ms`, 1D PS) | 20.41 | 21.61 | 29.77 | 22.52 | 67.72 | 325.74 | 629.00 | 3.13x | 21.13x |
-| Balance Diagnostics (`balance_ms`) | 30.58 | 32.74 | 55.39 | 16.83 | 293.65 | 1,807.92 | 905.00 | **8.97x** | **16.34x** |
-
-*Note: R 4.6.2 reports total median compute (`675.00 ms`) without per-stage medians in `results.json`. At $N > 10{,}000$, `ipw bench` uses 1D propensity-score matching by default unless `--mahalanobis` is passed.*
-
-### Same-Host `b1` Multi-Dataset Benchmark & Memory (`benchmarks/parity_summary.json`)
-
-Measured by `benchmarks/compare_parity.py` on `b1` (AMD Ryzen 7 6800H, 8C/16T, Linux x86_64):
-
-| Dataset | Size ($N \times p$) | Rust Compute (ms) | Python Compute (ms) | Compute Speedup | Rust Peak RSS (MB) | Python Peak RSS (MB) | Parity Fields | `max_abs_diff` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `parity.csv` (full suite + Mahalanobis) | $2{,}000 \times 15$ | 131.36 | 507.32 | **3.86x** | 14.88 | 236.89 | 1,704 / 1,704 PASS | `4.55e-13` |
-| `scale.csv` (median 3 warm runs) | $100{,}000 \times 15$ | 299.65 | 1,651.92 | **5.51x** | 214.38 | 379.23 | 15 / 15 PASS | `8.88e-16` |
-| `real_cms_hrrp.csv` (FY 2024 CMS SNF) | $9{,}573 \times 6$ | 99.87 | 3,724.00 | **37.29x** | 17.11 | 586.87 | 1,068 / 1,068 PASS | `6.16e-11` |
-| `real_cdc_places_usaleep.csv` (CDC Tracts) | $1{,}380 \times 9$ | 22.71 | 399.24 | **17.58x** | 15.12 | 222.17 | 1,212 / 1,212 PASS | `5.12e-13` |
-
-Additional single-run timings from `benchmarks/results.json`:
-- `parity.csv` ($2{,}000 \times 15$): `164.64 ms` (`python_m4`), `739.92 ms` (`python_b1`), `860.00 ms` (`r_m5`), `288.00 ms` compute / `1,335.00 ms` built-in `teffects` (`stata_mm4`).
-- `real_cms_hrrp.csv` ($9{,}573 \times 6$): `1,368.50 ms` (`python_m4`), `5,823.83 ms` (`python_b1`), `4,560.00 ms` (`stata_mm4`).
-- `real_cdc_places_usaleep.csv` ($1{,}380 \times 9$): `241.55 ms` (`python_m4`), `438.78 ms` (`python_b1`), `135.00 ms` (`stata_mm4`).
-
-### Real Empirical Health-Economics Cohorts
-
-Exact agency provenance and schemas are documented in [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md). Raw CSVs $> 500\text{ KB}$ are gitignored (`benchmarks/data/*.csv`). Results below are from `benchmarks/results.json` (verified to match Rust within $6.16 \times 10^{-11}$ on CMS and $5.12 \times 10^{-13}$ on CDC):
-
-- **CMS Medicare Post-Acute Care SNF Cohort (`real_cms_hrrp.csv`, FY 2024):** $N = 9{,}573$ providers ($N_1 = 4{,}875$, $N_0 = 4{,}698$), $p = 6$ case-mix/volume/markup covariates; treatment = high dual-eligible share ($\ge$ median), outcome = log standardized Medicare payment per stay. Strong selection yields PS ROC AUC `0.8890` (McFadden $R^2 = 0.3960$) and pre-weighting $\max |\text{SMD}| = 1.1958$. Under IPW ATE, $\max |\text{SMD}|$ remains `0.1531` and treated ESS drops to `438.0` (`-0.011687`, SE `0.015976`); IPW ATT control ESS drops to `365.0` (`+0.031063`, SE `0.008552`). By contrast, **ATO overlap weighting** achieves $\max |\text{SMD}| = 4.41 \times 10^{-15}$ with ESS `2,573.7 / 2,601.9` (`+0.000413`, SE `0.001835`), matching **AIPW ATO** (`+0.000389`, EIF SE `0.001841`), while **AIPW ATE** estimates `+0.003405` (EIF SE `0.004491`) and **first-moment EBal ATT** estimates `-0.009803` (M-est SE `0.004330`, control ESS `239.8`, $\max |\text{SMD}| = 5.32 \times 10^{-14}$).
-- **CDC PLACES + ACS + USALEEP Census-Tract Cohort (`real_cdc_places_usaleep.csv`):** $N = 1{,}380$ census tracts ($N_1 = 691$, $N_0 = 689$), $p = 9$ SDOH covariates; treatment = high poverty (`POV150` $\ge$ median), outcome = life expectancy at birth (`le_birth_yr`). Extreme positivity pressure yields PS ROC AUC `0.9266` (McFadden $R^2 = 0.5050$) and pre-weighting $\max |\text{SMD}| = 1.2740$. IPW ATE retains $\max |\text{SMD}| = 0.4126$ (`-1.919670` yrs, SE `0.320461`), IPW ATT control ESS drops to `43.7` (`-1.061885` yrs, SE `0.468243`), first-moment EBal ATT control ESS drops to `15.4` (`-0.391002` yrs, SE `0.350609`, $\max |\text{SMD}| = 7.33 \times 10^{-15}$), and **second-moment EBal ATT** cleanly reports `Entropy balancing convex hull infeasible`. **ATO** retains balanced ESS `294.9 / 305.5` with $\max |\text{SMD}| = 6.79 \times 10^{-16}$ (`-1.265090` yrs, SE `0.242835`; **AIPW ATO** `-1.324959` yrs, EIF SE `0.251343`).
-
----
-
-## Numerical Parity & Verification
-
-Target tolerance across every estimator, standard error, weight summary, dual multiplier, and balance diagnostic is **$10^{-9}$** (checked field-by-field against Python, R 4.6.2, and StataNow 19.5 SE).
-
-### Cross-Engine Parity Summary
-
-| Comparison | Dataset | Fields Checked | Result | `max_abs_diff` | `max_rel_diff` |
-| :--- | :--- | ---: | :--- | ---: | ---: |
-| Rust vs. Python (`parity_summary.json`) | `parity.csv` | 1,704 | **PASS (0 fail)** | `4.55e-13` | `2.19e-14` |
-| Rust vs. Python (`parity_summary.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `8.50e-16` |
-| Rust vs. Python (`parity_summary.json`) | `real_cms_hrrp.csv` | 1,068 | **PASS (0 fail)** | `6.16e-11` | `3.92e-12` |
-| Rust vs. Python (`parity_summary.json`) | `real_cdc_places_usaleep.csv` | 1,212 | **PASS (0 fail)** | `5.12e-13` | `2.13e-13` |
-| `rust_m5` / `m4` / `mm4` vs. `python_b1` (`results.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `1.46e-11` | `8.36e-16` |
-| `rust_ms5` vs. `python_b1` (`results.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `8.54e-16` |
-| `rust_m5` / `m4` / `mm4` vs. `r_m5` R 4.6.2 (`results.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `1.31e-10` | `5.63e-13` |
-| `rust_m5` / `m4` / `mm4` vs. `stata_mm4` (`results.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `1.46e-11` | `3.55e-16` |
-| `rust_ms5` vs. `stata_mm4` (`results.json`) | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `3.55e-16` |
-| `python_b1` vs. `r_m5` R 4.6.2 (`results.json`) | `parity.csv` | 1,707 | **PASS (0 fail)** | `2.17e-11` | `3.33e-14` |
-| `python_b1` vs. `stata_mm4` (`results.json`) | `parity.csv` | 1,707 | **PASS (0 fail)** | `2.27e-13` | `1.77e-15` |
-| `r_m5` vs. `stata_mm4` (`results.json`) | `parity.csv` | 1,707 | **PASS (0 fail)** | `2.17e-11` | `3.26e-14` |
-
-Per-family `max_abs_diff` on `parity.csv` (Rust vs. Python, `benchmarks/parity_summary.json`):
-
-- `propensity_mle`: `4.00e-15`
-- `matching`: `1.42e-14`
-- `ipw`: `2.27e-13`
-- `aipw`: `2.27e-13`
-- `entropy_balancing`: `2.27e-13`
-- `balance`: `4.55e-13`
-
-**StataNow 19.5 SE Official Built-in Verification (`stata_builtin_checks` in `results.json`):** `max_diff_mata_vs_stata_builtin = 2.22e-15` across official `logit`, `roctab`, `ksmirnov`, `teffects ipw` (ATE & ATT), `teffects aipw` (ATE & ATT M-est), `teffects nnmatch` (Mahalanobis & inverse-variance, uncorrected & bias-corrected), and `teffects psmatch`.
-
-**Algebraic Exact-Balance Verification (`scale.csv`, `results.json`):**
-- Logistic ATO post-weighting $\max_j |\text{SMD}_j|$: `1.11e-16` (`rust_m5`/`m4`/`mm4`), `2.22e-16` (`rust_ms5`), `2.22e-16` (`python_b1`), `1.34e-14` (`r_m5`), `2.43e-17` (`stata_mm4`).
-- First-moment Entropy Balancing ATT post-weighting $\max_j |\text{SMD}_j|$: `1.63e-16` (`rust_m5`/`m4`/`mm4`), `1.46e-16` (`rust_ms5`), `9.99e-16` (`python_b1`), `5.63e-13` (`r_m5`), `1.39e-16` (`stata_mm4`).
-
-### Running Local CI & Cross-Language Parity
-
-CI is 100% local (zero `.github/workflows/` files). Run all gates via:
-
-```bash
-bash scripts/verify.sh
-```
-
-`scripts/verify.sh` enforces:
-1. No `.github` or `.github/workflows` directory exists.
-2. `cargo fmt --all -- --check`
-3. `cargo clippy --workspace --all-targets -- -D warnings`
-4. `cargo test --workspace --release`
-
-To regenerate datasets and re-run the Python parity comparator:
-
-```bash
-python3 benchmarks/generate_data.py
-python3 benchmarks/compare_parity.py
-```
-
-*(Set `REAL_DATA_DIR` before running `generate_data.py` if you have the public CMS/CDC CSVs documented in [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md).)*
 
 ---
 
@@ -241,7 +182,7 @@ python3 benchmarks/compare_parity.py
 cargo build --release
 ```
 
-This builds `target/release/ipw` with `opt-level = 3`, `lto = "fat"`, and `codegen-units = 1`, requiring only the Rust standard library.
+Builds `target/release/ipw` with `opt-level = 3`, `lto = "fat"`, and `codegen-units = 1`, requiring only the Rust standard library.
 
 ### CLI Commands
 
@@ -346,76 +287,89 @@ fn run_pipeline(y: Vec<f64>, d: Vec<u8>, x_flat: Vec<f64>, p: usize) -> Result<(
 }
 ```
 
----
-
-## Python, R & Stata Wrappers (Zero Extra Crates)
-
-PhD researchers in Python, R, and Stata can call the compiled pure-Rust `ipw` binary (`crates/ipw-cli`, built via `cargo build --release`) directly without PyO3, extendr, or any extra Rust crate. Each wrapper auto-discovers the compiled binary via `IPW_BIN`, `$CARGO_TARGET_DIR/release/ipw`, `target/release/ipw`, or `PATH`, marshals inputs via temporary CSV/JSON at full 17-digit IEEE-754 precision, and cleans up temporary files automatically.
-
-### Python (`wrappers/python/ipw_py.py`)
-
-Requires only the Python standard library and `numpy`. Accepts `(y, d, X)` NumPy arrays, pandas DataFrames / column dicts, or CSV paths, and returns typed dataclasses with `numpy.ndarray` fields (`coefficients`, `se_mle`, `se_hc0`, `ci`, `potential_outcomes`, `gamma_treated`, `control_dual_multipliers`, `smd_pre`, `smd_post`, etc.).
-
-```python
-import numpy as np
-from wrappers.python import ipw_py as ipw
-
-# Pass NumPy arrays (y, d, X) or data="benchmarks/data/parity.csv"
-aipw = ipw.estimate_aipw(y, d, X, estimand="ate")
-ato  = ipw.estimate_ipw(y, d, X, estimand="ato")
-ebal = ipw.estimate_ebal(y, d, X, estimand="att", moments=1)
-bal  = ipw.compute_balance(y, d, X, method="ipw", estimand="ato")
-print(aipw.estimate, aipw.se_eif, aipw.ci, bal.max_abs_smd_post)
-```
-
-Run the built-in example or doctests:
+Run the worked Monte Carlo + empirical health-policy replication example (with LaTeX table generation):
 
 ```bash
-python3 wrappers/python/ipw_py.py
-python3 -m doctest -v wrappers/python/ipw_py.py
+cargo run --release --example phd_replication
 ```
 
-### R (`wrappers/r/ipw.R`)
+### Python, R & Stata Wrappers (Zero Extra Crates)
 
-Uses `data.table::fwrite` (with base-R `write.csv` fallback) and `jsonlite::fromJSON` (with a built-in pure base-R RFC-8259 JSON parser fallback), returning tidy S3 lists and `data.frame`s (`$summary`, `$estimates`, `$coefficients`, `$covariates`).
+Applied researchers in Python, R, and Stata can invoke the compiled `ipw` binary directly via thin zero-extra-crate wrappers (`IPW_BIN` or auto-discovered `target/release/ipw`):
 
-```r
-source("wrappers/r/ipw.R")
+- **Python ([wrappers/python/ipw_py.py](wrappers/python/ipw_py.py)):** NumPy + stdlib; accepts `(y, d, X)` arrays, pandas DataFrames, or CSV paths; returns typed dataclasses (`python3 -m doctest -v wrappers/python/ipw_py.py`).
+- **R ([wrappers/r/ipw.R](wrappers/r/ipw.R)):** Uses `data.table::fwrite` / `write.csv` and `jsonlite::fromJSON` (with a built-in pure base-R JSON parser fallback), returning tidy S3 lists and `data.frame`s.
+- **Stata ([wrappers/stata/ipw.ado](wrappers/stata/ipw.ado)):** Exports at `%24.17g` precision, parses JSON in pure Mata, and posts `e(b)`, `e(V)`, `e(sample)`, and `r()` scalars.
 
-suite <- ipw_estimate(df, outcome = "y", treatment = "d", covariates = c("x1", "x2", "x3"))
-suite$estimates            # tidy data.frame across IPW, AIPW, EBal, Matching
-aipw  <- ipw_aipw(df, outcome = "y", treatment = "d", estimand = "ate")
-bal   <- ipw_balance(df, outcome = "y", treatment = "d", method = "ipw", estimand = "ato")
-bal$covariates             # tidy pre/post SMD, VR, and KS data.frame
+---
+
+## Numerical Parity & Verification
+
+Target tolerance across every propensity score coefficient, standard error, IPW/AIPW/EBal/matching estimate, dual multiplier, and balance diagnostic is **$10^{-9}$**.
+
+### Cross-Engine Parity Summary (`benchmarks/results.json` & `benchmarks/parity_summary.json`)
+
+| Comparison | Source File | Dataset | Fields Checked | Result | `max_abs_diff` | `max_rel_diff` |
+| :--- | :--- | :--- | ---: | :--- | ---: | ---: |
+| `rust_ms5` vs. `python_m4` | `results.json` | `scale.csv` | 15 | **PASS (0 fail)** | `6.66e-16` | `6.66e-16` |
+| `rust_ms5` vs. `python_b1` | `results.json` | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `7.77e-16` |
+| `rust_ms5` vs. `stata_mm4` | `results.json` | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `3.55e-16` |
+| `rust_m4` / `rust_mm4` vs. `python_m4` / `python_b1` / `stata_mm4` | `results.json` | `scale.csv` | 15 | **PASS (0 fail)** | `1.46e-11` | `8.85e-16` |
+| `python_b1` vs. `stata_mm4` | `results.json` | `parity.csv` | 1,587 | **PASS (0 fail)** | `2.27e-13` | `4.35e-14` |
+| `python_b1` vs. `stata_mm4` | `results.json` | `real_cms_hrrp.csv` | 960 | **PASS (0 fail)** | `9.12e-11` | `9.12e-11` |
+| `python_b1` vs. `stata_mm4` | `results.json` | `real_cdc_places_usaleep.csv` | 1,103 | **PASS (0 fail)** | `3.78e-12` | `3.78e-12` |
+| Rust vs. Python (`b1` comparator) | `parity_summary.json` | `parity.csv` | 1,704 | **PASS (0 fail)** | `4.55e-13` | `2.19e-14` |
+| Rust vs. Python (`b1` comparator) | `parity_summary.json` | `scale.csv` | 15 | **PASS (0 fail)** | `8.88e-16` | `7.77e-16` |
+| Rust vs. Python (`b1` comparator) | `parity_summary.json` | `real_cms_hrrp.csv` | 1,068 | **PASS (0 fail)** | `6.17e-11` | `1.73e-12` |
+| Rust vs. Python (`b1` comparator) | `parity_summary.json` | `real_cdc_places_usaleep.csv` | 1,212 | **PASS (0 fail)** | `1.49e-12` | `2.14e-13` |
+
+Per-family `max_abs_diff` on `parity.csv` (Rust vs. Python in [benchmarks/parity_summary.json](benchmarks/parity_summary.json)):
+- `propensity_mle`: `5.33e-15`
+- `matching`: `1.42e-14`
+- `entropy_balancing`: `1.14e-13`
+- `ipw`: `2.27e-13`
+- `aipw`: `2.27e-13`
+- `balance`: `4.55e-13`
+
+**StataNow 19.5 SE Official Built-in Verification (`stata_builtin_checks` in `benchmarks/results.json`):** `max_diff_mata_vs_stata_builtin = 2.22e-15` across official `logit`, `roctab`, `ksmirnov`, `teffects ipw` (ATE & ATT), `teffects aipw` (ATE & ATT M-est), `teffects nnmatch` (Mahalanobis & inverse-variance, uncorrected & bias-corrected), and `teffects psmatch`. *(R 4.6.2 parity was skipped in the `2026-12-29T17:19:49Z` `results.json` run due to the `m5` rsync staging failure noted above.)*
+
+**Algebraic Exact-Balance Verification (`scale.csv`, `benchmarks/results.json`):**
+- Logistic ATO post-weighting $\max_j |\text{SMD}_j|$: `1.11e-16` (`rust_ms5`), `2.95e-17` (`rust_m4`, `rust_mm4`), `1.11e-16` (`python_m4`), `2.22e-16` (`python_b1`), `2.43e-17` (`stata_mm4`).
+- First-moment Entropy Balancing ATT post-weighting $\max_j |\text{SMD}_j|$: `2.22e-16` (`rust_ms5`), `1.14e-16` (`rust_m4`, `rust_mm4`), `8.88e-16` (`python_m4`), `9.99e-16` (`python_b1`), `1.39e-16` (`stata_mm4`).
+
+### Running Local CI & Parity Checks
+
+CI is 100% local (zero `.github/workflows/` files). Verify formatting, strict Clippy lints, and all release tests via:
+
+```bash
+bash scripts/verify.sh
 ```
 
-### Stata (`wrappers/stata/ipw.ado`)
+[scripts/verify.sh](scripts/verify.sh) enforces:
+1. No `.github` or `.github/workflows` directory exists.
+2. `cargo fmt --all -- --check`
+3. `cargo clippy --workspace --all-targets -- -D warnings`
+4. `cargo test --workspace --release`
 
-Exports the estimation sample via `export delimited` at `%24.17g` precision, invokes `ipw` through `shell`, parses JSON in pure Mata, and posts results to both `e()` (including `e(b)`, `e(V)`, `e(sample)` for `ereturn display`, `_b[]`, `_se[]`, and `esttab`) and `r()` scalars.
+To regenerate datasets and re-run the Python parity comparator:
 
-```stata
-adopath ++ "wrappers/stata"
-
-ipw y d x1 x2 x3, method(aipw) estimand(ate)
-display e(estimate) " (SE = " e(se) "), r(tau) = " r(tau)
-
-ipw y d x1 x2 x3, method(ipw) estimand(ato)
-ipw y d x1 x2 x3, method(ebal) estimand(att) moments(1)
-ipw y d x1 x2 x3, method(match) estimand(att) metric(mahalanobis)
-ipw y d x1 x2 x3, method(balance) balmethod(ipw) estimand(ato) loveplot
-ipw y d x1 x2 x3, method(estimate)
+```bash
+python3 benchmarks/generate_data.py
+python3 benchmarks/compare_parity.py
 ```
+
+*(Set `REAL_DATA_DIR` before running `generate_data.py` if you have the public CMS/CDC CSVs documented in [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md).)*
 
 ---
 
 ## Honest Limitations & Engineering Notes
 
-1. **Where pure Rust wins most vs. where BLAS / C parsers remain competitive:** On `m4` ($N = 100{,}000$, $p = 15$), pure Rust leads sharply in sorting- and loop-bound stages — **8.97x** in `balance_ms` (`32.74` vs. `293.65 ms`), **3.13x** in 1D PS `matching_ms` (`21.61` vs. `67.72 ms`), and **2.78x** in `ps_mle_ms` (`14.75` vs. `41.02 ms`). Against `pandas`' C CSV parser and Apple Accelerate BLAS on `m4`, pure-`std` `load_ms` (`47.03` vs. `10.38 ms`, **0.22x**), `ipw_ms` (`8.89` vs. `6.70 ms`, **0.75x**), and `aipw_ms` (`25.67` vs. `25.00 ms`, **0.97x**) are slower or roughly tied. Against StataNow 19.5 SE on `mm4`, Rust leads every stage by **5.69x** to **21.13x**. On `b1` (`benchmarks/parity_summary.json`), the largest speedup (**37.29x**, `99.87` vs. `3,724.00 ms`) occurs on `real_cms_hrrp.csv` ($N = 9{,}573$) where full multivariate Mahalanobis matching dominates.
-2. **Thread scaling has diminishing returns for small $p$:** On $N = 100{,}000$, $p = 15$, `rust_m5` (10 threads) finished at `135.95 ms` median compute vs. `148.40 ms` on `rust_ms5` (18 threads). `balance_ms` scaled down (`30.58` $\to$ `16.83 ms`), while smaller reductions such as `aipw_ms` (`24.08` $\to$ `31.74 ms`) paid thread-dispatch and cache-coherence overhead.
+1. **Where pure Rust wins most vs. where C parsers remain faster:** On `m4` ($N = 100{,}000$, $p = 15$, `benchmarks/results.json`), Rust beats Python/NumPy/`statsmodels` across every compute stage — **21.66x** in `balance_ms` (`14.38` vs. `311.41 ms`), **8.08x** in 1D PS `matching_ms` (`9.42` vs. `76.11 ms`), **3.12x** in `ps_mle_ms` (`13.78` vs. `43.06 ms`), **2.25x** in `ebal_ms` (`23.95` vs. `53.87 ms`), **2.15x** in `aipw_ms` (`12.01` vs. `25.82 ms`), and **1.67x** in `ipw_ms` (`4.23` vs. `7.04 ms`). The sole stage where Python is faster is `load_ms` (`12.30` vs. `56.05 ms`, **0.22x**), because `pandas` uses a specialized multi-threaded C CSV tokenizer whereas `ipw-core` parses UTF-8 floats in pure `std`.
+2. **Single-core vs. multi-core scaling:** On `scale.csv` ($N = 100{,}000$, $p = 15$, `benchmarks/results.json`), multi-threading yields **2.06x** speedup on `rust_mm4` (1T `199.74 ms` $\to$ 10T `96.73 ms`), **2.52x** on `rust_m4` (1T `196.10 ms` $\to$ 10T `77.77 ms`), and **3.41x** on `rust_ms5` (1T `157.27 ms` $\to$ 18T `46.15 ms`). Scaling is sub-linear at $p = 15$ because each Newton iteration on $k = 16$ columns is memory-bandwidth and synchronization bound, and `load_ms` (`39.29`–`56.05 ms`) is single-threaded and accounts for ~39–45% of end-to-end runtime.
 3. **Estimator scope:** Treatments must be binary ($D_i \in \{0, 1\}$), designs are cross-sectional (with cluster-robust influence-function SEs available in `ipw_core::inference`), and AIPW outcome nuisances are parametric linear OLS or logistic MLE (no built-in tree/forest learners).
 4. **Known numerical edge cases (explicitly guarded):**
-   - Higher-order entropy balancing (`MomentOrder::Second` / `Third`) returns `IpwError::ConvexHullInfeasible` when target moments lie outside the relative interior of the source-arm convex hull (as observed empirically on `real_cdc_places_usaleep.csv` `att_m2`).
-   - Unregularized logistic MLE returns `IpwError::QuasiCompleteSeparation` when $|\eta_i| > 35$ and $\|\beta\|_\infty > 50$ with a rank-deficient Hessian; supply `--ridge <lambda>` if penalized propensity scores are intended.
+   - Higher-order entropy balancing (`MomentOrder::Second` / `Third`) returns `IpwError::ConvexHullInfeasible` when target moments lie outside the relative interior of the source-arm convex hull (observed empirically on `real_cdc_places_usaleep.csv` `att_m2`).
+   - Unregularized logistic MLE returns `IpwError::QuasiCompleteSeparation` when $|\eta_i| > 35$ and $\|\beta\|_\infty > 50$ with a rank-deficient Hessian; pass `--ridge <lambda>` if penalized propensity scores are intended.
    - `ipw bench` defaults to 1D propensity-score matching when $N > 10{,}000$ to avoid quadratic multivariate runtime unless `--mahalanobis` or `--include-matching` is explicitly passed.
 
 ---
@@ -430,12 +384,14 @@ ipw-rs/
 │   │   ├── src/                # propensity, ipw, aipw, ebal, matching, balance, inference, linalg, stats, io, rng, data, error, lib
 │   │   └── tests/              # Unit & integration test suites
 │   └── ipw-cli/                # Zero-dependency CLI binary `ipw` (depends only on ipw-core)
+├── examples/
+│   └── phd_replication.rs      # Worked Monte Carlo + empirical health-policy replication & LaTeX tables
 ├── wrappers/
 │   ├── python/ipw_py.py        # Zero-extra-crate Python wrapper (NumPy arrays + doctests)
 │   ├── r/ipw.R                 # Zero-extra-crate R wrapper (data.table::fwrite + tidy lists/data.frames)
 │   └── stata/ipw.ado           # Zero-extra-crate Stata .ado wrapper (shell + Mata JSON -> e()/r())
 ├── benchmarks/
-│   ├── results.json            # Live fleet benchmark output (Rust, Python, R 4.6.2, StataNow 19.5 SE)
+│   ├── results.json            # Live fleet benchmark output (ms5, m4, mm4, b1; measured 2026-12-29T17:19:49Z)
 │   ├── parity_summary.json     # Same-host b1 parity & peak RSS summary
 │   ├── generate_data.py        # Deterministic parity/scale DGP & real CMS/CDC slice builder
 │   ├── compare_parity.py       # Rust vs. Python 1e-9 field-by-field comparator
@@ -444,6 +400,7 @@ ipw-rs/
 │   └── bench_stata.do          # StataNow 19.5 SE / Mata + official teffects reference suite
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical & algorithmic specification
+│   ├── PHD_GUIDE.md            # Applied PhD econometrics guide
 │   └── DATA_PROVENANCE.md      # Agency provenance & schemas for CMS/CDC public cohorts
 └── scripts/
     └── verify.sh               # Local CI gate (no .github/workflows, fmt, clippy -D warnings, release tests)

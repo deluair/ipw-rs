@@ -3,14 +3,16 @@
 //! backtracking line search, quasi-complete separation detection, and Crump (2009)
 //! optimal overlap trimming.
 
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use crate::data::ObservationalData;
 use crate::error::{IpwError, Result};
 use crate::linalg::{
-    axpy_unrolled4, cholesky_decompose, cholesky_inverse, dot, dot_unrolled4, lu_inverse,
-    neumaier_sum, solve_spd_robust, weighted_gram_into_reusable, worker_count, Matrix,
-    NeumaierAccumulator,
+    axpy_unrolled4, cholesky_decompose_into, cholesky_inverse, dot, dot_unrolled4,
+    gram_accumulate_row_tile, gram_chunk_with_sq_into, lu_inverse, neumaier_sum,
+    solve_spd_robust_into, weighted_gram_into_reusable, worker_count, Matrix, NeumaierAccumulator,
+    SpdSolveScratch,
 };
 use crate::stats::{log1p_exp, logit, normal_two_sided_p, roc_auc, sigmoid};
 
@@ -174,6 +176,164 @@ fn ridge_penalty_term(beta: &[f64], lambda: f64, include_intercept: bool) -> f64
     0.5 * lambda * sum_sq
 }
 
+/// Pre-allocated workspace for zero-allocation Newton-Raphson iterations in logistic MLE.
+struct LogisticSolverScratch {
+    eta: Vec<f64>,
+    probs: Vec<f64>,
+    w_buf: Vec<f64>,
+    eta_cand: Vec<f64>,
+    probs_cand: Vec<f64>,
+    w_cand: Vec<f64>,
+    grad: Vec<f64>,
+    grad_cand: Vec<f64>,
+    beta_cand: Vec<f64>,
+    delta: Vec<f64>,
+    tri_buf: Vec<f64>,
+    thread_tri_buf: Vec<f64>,
+    thread_grad_buf: Vec<f64>,
+    thread_ll_buf: Vec<f64>,
+    fisher: Matrix,
+    spd_scratch: SpdSolveScratch,
+}
+
+impl LogisticSolverScratch {
+    fn new(n: usize, k: usize) -> Self {
+        Self {
+            eta: vec![0.0_f64; n],
+            probs: vec![0.0_f64; n],
+            w_buf: vec![0.0_f64; n],
+            eta_cand: vec![0.0_f64; n],
+            probs_cand: vec![0.0_f64; n],
+            w_cand: vec![0.0_f64; n],
+            grad: vec![0.0_f64; k],
+            grad_cand: vec![0.0_f64; k],
+            beta_cand: vec![0.0_f64; k],
+            delta: vec![0.0_f64; k],
+            tri_buf: vec![0.0_f64; k * (k + 1) / 2],
+            thread_tri_buf: Vec::new(),
+            thread_grad_buf: Vec::new(),
+            thread_ll_buf: Vec::new(),
+            fisher: Matrix::zeros(k, k),
+            spd_scratch: SpdSolveScratch::new(k),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_logistic_state_grad_fisher_chunk(
+    x_sub: &[f64],
+    y_sub: &[u8],
+    beta: &[f64],
+    k: usize,
+    eta_sub: &mut [f64],
+    probs_sub: &mut [f64],
+    w_sub: &mut [f64],
+    grad_out: &mut [f64],
+    sq_buf: &mut [f64],
+    tri_out: &mut [f64],
+    build_fisher: bool,
+) -> f64 {
+    grad_out.fill(0.0);
+    let sq_len = k * k;
+    let use_fused_gram = build_fisher && k <= 64;
+    if use_fused_gram {
+        sq_buf[..sq_len].fill(0.0);
+    }
+    let mut ll = NeumaierAccumulator::new();
+    for i in 0..y_sub.len() {
+        let row = &x_sub[i * k..(i + 1) * k];
+        let lin = dot_unrolled4(row, beta);
+        let (p, softplus) = if lin >= 0.0 {
+            let e = (-lin).exp();
+            (1.0 / (1.0 + e), lin + e.ln_1p())
+        } else {
+            let e = lin.exp();
+            (e / (1.0 + e), e.ln_1p())
+        };
+        let yi = y_sub[i] as f64;
+        ll.add(yi * lin - softplus);
+        eta_sub[i] = lin;
+        probs_sub[i] = p;
+        let wi = p * (1.0 - p);
+        w_sub[i] = wi;
+        axpy_unrolled4(grad_out, yi - p, row);
+        if use_fused_gram && wi != 0.0 {
+            gram_accumulate_row_tile(row, wi, k, &mut sq_buf[..sq_len], 0, k, k);
+        }
+    }
+    if build_fisher {
+        if use_fused_gram {
+            let mut idx = 0usize;
+            for a in 0..k {
+                let len = k - a;
+                tri_out[idx..idx + len].copy_from_slice(&sq_buf[a * k + a..(a + 1) * k]);
+                idx += len;
+            }
+        } else {
+            gram_chunk_with_sq_into(x_sub, w_sub, k, sq_buf, tri_out);
+        }
+    }
+    ll.finish()
+}
+
+fn eval_logistic_meat_chunk(
+    x_sub: &[f64],
+    y_sub: &[u8],
+    probs_sub: &[f64],
+    w_sub: &mut [f64],
+    k: usize,
+    sq_buf: &mut [f64],
+    tri_out: &mut [f64],
+) -> f64 {
+    let sq_len = k * k;
+    let use_fused = k <= 64;
+    if use_fused {
+        sq_buf[..sq_len].fill(0.0);
+    }
+    let mut brier = NeumaierAccumulator::new();
+    for i in 0..y_sub.len() {
+        let r = (y_sub[i] as f64) - probs_sub[i];
+        let r2 = r * r;
+        w_sub[i] = r2;
+        brier.add(r2);
+        if use_fused && r2 != 0.0 {
+            let row = &x_sub[i * k..(i + 1) * k];
+            gram_accumulate_row_tile(row, r2, k, &mut sq_buf[..sq_len], 0, k, k);
+        }
+    }
+    if use_fused {
+        let mut idx = 0usize;
+        for a in 0..k {
+            let len = k - a;
+            tri_out[idx..idx + len].copy_from_slice(&sq_buf[a * k + a..(a + 1) * k]);
+            idx += len;
+        }
+    } else {
+        gram_chunk_with_sq_into(x_sub, w_sub, k, sq_buf, tri_out);
+    }
+    brier.finish()
+}
+
+#[derive(Clone, Copy)]
+enum LogitCmd {
+    Idle,
+    EvalStateGradFisher { use_cand: bool, build_fisher: bool },
+    EvalLlOnly,
+    EvalMeat,
+    Done,
+}
+
+struct LogitPoolShared {
+    generation: usize,
+    done_count: usize,
+    cmd: LogitCmd,
+    beta: Vec<f64>,
+    chunk_ll: Vec<f64>,
+    chunk_grad: Vec<Vec<f64>>,
+    chunk_tri: Vec<Vec<f64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_logistic_state_grad_chunk(
     x_sub: &[f64],
     y_sub: &[u8],
@@ -181,21 +341,14 @@ fn eval_logistic_state_grad_chunk(
     k: usize,
     eta_sub: &mut [f64],
     probs_sub: &mut [f64],
+    w_sub: &mut [f64],
     grad_out: &mut [f64],
 ) -> f64 {
-    grad_out.fill(0.0);
-    let mut ll = NeumaierAccumulator::new();
-    for i in 0..y_sub.len() {
-        let row = &x_sub[i * k..(i + 1) * k];
-        let lin = dot_unrolled4(row, beta);
-        let p = sigmoid(lin);
-        let yi = y_sub[i] as f64;
-        ll.add(yi * lin - log1p_exp(lin));
-        eta_sub[i] = lin;
-        probs_sub[i] = p;
-        axpy_unrolled4(grad_out, yi - p, row);
-    }
-    ll.finish()
+    let mut sq = Vec::new();
+    let mut tri = Vec::new();
+    eval_logistic_state_grad_fisher_chunk(
+        x_sub, y_sub, beta, k, eta_sub, probs_sub, w_sub, grad_out, &mut sq, &mut tri, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,8 +360,10 @@ fn eval_logistic_state_and_grad_into(
     include_intercept: bool,
     eta: &mut [f64],
     probs: &mut [f64],
+    w_buf: &mut [f64],
     grad: &mut [f64],
     thread_grad_scratch: &mut Vec<f64>,
+    thread_ll_scratch: &mut Vec<f64>,
 ) -> (f64, f64) {
     let n = design.nrows();
     let k = design.ncols();
@@ -216,56 +371,68 @@ fn eval_logistic_state_and_grad_into(
     let n_threads = worker_count(n, 4096);
 
     let ll_unpen = if n_threads == 1 {
-        eval_logistic_state_grad_chunk(x_slice, y_binary, beta, k, eta, probs, grad)
+        eval_logistic_state_grad_chunk(x_slice, y_binary, beta, k, eta, probs, w_buf, grad)
     } else {
         let chunk_rows = n.div_ceil(n_threads);
         let active_threads = n.div_ceil(chunk_rows);
-        let needed = active_threads * k;
-        if thread_grad_scratch.len() < needed {
-            thread_grad_scratch.resize(needed, 0.0);
+        let needed_grad = active_threads * k;
+        if thread_grad_scratch.len() < needed_grad {
+            thread_grad_scratch.resize(needed_grad, 0.0);
         }
-        let partials: Vec<f64> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(active_threads);
-            let mut rest_eta = eta;
-            let mut rest_probs = probs;
-            let mut rest_grad = &mut thread_grad_scratch[..needed];
-            let mut start = 0usize;
-            while start < n && !rest_eta.is_empty() {
-                let take = chunk_rows.min(rest_eta.len());
-                let (eta_chunk, tail_eta) = rest_eta.split_at_mut(take);
-                let (probs_chunk, tail_probs) = rest_probs.split_at_mut(take);
-                let (grad_chunk, tail_grad) = rest_grad.split_at_mut(k);
-                rest_eta = tail_eta;
-                rest_probs = tail_probs;
-                rest_grad = tail_grad;
-                let sub_x = &x_slice[start * k..(start + take) * k];
-                let sub_y = &y_binary[start..start + take];
-                handles.push(s.spawn(move || {
-                    eval_logistic_state_grad_chunk(
-                        sub_x,
-                        sub_y,
-                        beta,
-                        k,
-                        eta_chunk,
-                        probs_chunk,
-                        grad_chunk,
-                    )
-                }));
-                start += take;
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    out.push(v);
+        if thread_ll_scratch.len() < active_threads {
+            thread_ll_scratch.resize(active_threads, 0.0);
+        }
+        let ll_slots = &mut thread_ll_scratch[..active_threads];
+        {
+            let main_take = chunk_rows.min(n);
+            let (main_eta, mut rest_eta) = eta.split_at_mut(main_take);
+            let (main_probs, mut rest_probs) = probs.split_at_mut(main_take);
+            let (main_w, mut rest_w) = w_buf.split_at_mut(main_take);
+            let (main_grad, mut rest_grad) = thread_grad_scratch[..needed_grad].split_at_mut(k);
+            let (main_ll, mut rest_ll) = ll_slots.split_at_mut(1);
+            let main_x = &x_slice[..main_take * k];
+            let main_y = &y_binary[..main_take];
+
+            thread::scope(|s| {
+                let mut start = main_take;
+                while start < n && !rest_eta.is_empty() {
+                    let take = chunk_rows.min(rest_eta.len());
+                    let (eta_chunk, tail_eta) = rest_eta.split_at_mut(take);
+                    let (probs_chunk, tail_probs) = rest_probs.split_at_mut(take);
+                    let (w_chunk, tail_w) = rest_w.split_at_mut(take);
+                    let (grad_chunk, tail_grad) = rest_grad.split_at_mut(k);
+                    let (ll_slot, tail_ll) = rest_ll.split_at_mut(1);
+                    rest_eta = tail_eta;
+                    rest_probs = tail_probs;
+                    rest_w = tail_w;
+                    rest_grad = tail_grad;
+                    rest_ll = tail_ll;
+                    let sub_x = &x_slice[start * k..(start + take) * k];
+                    let sub_y = &y_binary[start..start + take];
+                    s.spawn(move || {
+                        ll_slot[0] = eval_logistic_state_grad_chunk(
+                            sub_x,
+                            sub_y,
+                            beta,
+                            k,
+                            eta_chunk,
+                            probs_chunk,
+                            w_chunk,
+                            grad_chunk,
+                        );
+                    });
+                    start += take;
                 }
-            }
-            out
-        });
-        grad.fill(0.0);
-        for t in 0..active_threads {
+                main_ll[0] = eval_logistic_state_grad_chunk(
+                    main_x, main_y, beta, k, main_eta, main_probs, main_w, main_grad,
+                );
+            });
+        }
+        grad.copy_from_slice(&thread_grad_scratch[..k]);
+        for t in 1..active_threads {
             axpy_unrolled4(grad, 1.0, &thread_grad_scratch[t * k..(t + 1) * k]);
         }
-        neumaier_sum(&partials)
+        neumaier_sum(ll_slots)
     };
 
     if lambda > 0.0 {
@@ -289,62 +456,16 @@ fn eval_logistic_ll_chunk(x_sub: &[f64], y_sub: &[u8], beta: &[f64], k: usize) -
     ll.finish()
 }
 
-fn eval_logistic_ll_only(
-    design: &Matrix,
-    y_binary: &[u8],
-    beta: &[f64],
-    lambda: f64,
-    include_intercept: bool,
-) -> (f64, f64) {
-    let n = design.nrows();
-    let k = design.ncols();
-    let x_slice = design.as_slice();
-    let n_threads = worker_count(n, 4096);
-
-    let ll_unpen = if n_threads == 1 {
-        eval_logistic_ll_chunk(x_slice, y_binary, beta, k)
-    } else {
-        let chunk_rows = n.div_ceil(n_threads);
-        let partials: Vec<f64> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let start = t * chunk_rows;
-                if start >= n {
-                    break;
-                }
-                let end = (start + chunk_rows).min(n);
-                let sub_x = &x_slice[start * k..end * k];
-                let sub_y = &y_binary[start..end];
-                handles.push(s.spawn(move || eval_logistic_ll_chunk(sub_x, sub_y, beta, k)));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    out.push(v);
-                }
-            }
-            out
-        });
-        neumaier_sum(&partials)
-    };
-    let ll_pen = ll_unpen - ridge_penalty_term(beta, lambda, include_intercept);
-    (ll_unpen, ll_pen)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn build_fisher_info_into(
+fn build_fisher_info_from_weights_into(
     design: &Matrix,
-    probs: &[f64],
+    w_buf: &[f64],
     lambda: f64,
     include_intercept: bool,
-    w_buf: &mut [f64],
     tri_buf: &mut [f64],
     thread_tri_buf: &mut Vec<f64>,
     fisher_out: &mut Matrix,
 ) -> Result<()> {
-    for (w_slot, &p) in w_buf.iter_mut().zip(probs.iter()) {
-        *w_slot = p * (1.0 - p);
-    }
     weighted_gram_into_reusable(design, w_buf, tri_buf, thread_tri_buf, fisher_out)?;
     if lambda > 0.0 {
         let k = fisher_out.ncols();
@@ -419,36 +540,143 @@ pub fn fit_logistic_raw(
         });
     }
 
-    let mut col_l1 = vec![0.0_f64; k];
-    let mut col_mean = vec![0.0_f64; k];
-    let mut col_m2 = vec![0.0_f64; k];
-    let mut col_sq = vec![0.0_f64; k];
-    let mut col0_is_ones = config.include_intercept;
+    // Parallel zero-division two-pass column statistics + finiteness validation.
     let design_slice = design.as_slice();
-    for r in 0..n {
-        let row = &design_slice[r * k..(r + 1) * k];
-        if col0_is_ones && row[0] != 1.0 {
-            col0_is_ones = false;
-        }
-        let inv_r1 = 1.0 / ((r + 1) as f64);
-        for j in 0..k {
-            let v = row[j];
-            if !v.is_finite() {
-                return Err(IpwError::NonFiniteValue {
-                    context: "propensity::fit_logistic_raw design".to_string(),
-                    index: Some(r * k + j),
-                });
+    let nf = n as f64;
+    let stats_threads = worker_count(n, 8192);
+    type ColSumChunk = (bool, Vec<f64>, Vec<f64>);
+    let (col_l1, col_mean, col_m2, col_sq, col0_is_ones) = if stats_threads == 1 {
+        let mut col_l1 = vec![0.0_f64; k];
+        let mut col_sum = vec![0.0_f64; k];
+        let mut col_sq = vec![0.0_f64; k];
+        let mut col0_is_ones = config.include_intercept;
+        for r in 0..n {
+            let row = &design_slice[r * k..(r + 1) * k];
+            if col0_is_ones && row[0] != 1.0 {
+                col0_is_ones = false;
             }
-            col_l1[j] += v.abs();
-            // Welford single-pass centered variance avoids catastrophic cancellation
-            // on large-offset covariates (e.g., timestamps or 1e8 + N(0, 1)).
-            let delta = v - col_mean[j];
-            col_mean[j] += delta * inv_r1;
-            let delta2 = v - col_mean[j];
-            col_m2[j] += delta * delta2;
-            col_sq[j] += v * v;
+            for j in 0..k {
+                let v = row[j];
+                if !v.is_finite() {
+                    return Err(IpwError::NonFiniteValue {
+                        context: "propensity::fit_logistic_raw design".to_string(),
+                        index: Some(r * k + j),
+                    });
+                }
+                col_l1[j] += v.abs();
+                col_sum[j] += v;
+                col_sq[j] += v * v;
+            }
         }
-    }
+        let col_mean: Vec<f64> = col_sum.iter().map(|&s| s / nf).collect();
+        let mut col_m2 = vec![0.0_f64; k];
+        for r in 0..n {
+            let row = &design_slice[r * k..(r + 1) * k];
+            for j in 0..k {
+                let d = row[j] - col_mean[j];
+                col_m2[j] += d * d;
+            }
+        }
+        (col_l1, col_mean, col_m2, col_sq, col0_is_ones)
+    } else {
+        let chunk_rows = n.div_ceil(stats_threads);
+        let inc_int = config.include_intercept;
+        let parts: Vec<Result<(ColSumChunk, Vec<f64>)>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stats_threads);
+            for t in 0..stats_threads {
+                let start = t * chunk_rows;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_rows).min(n);
+                let nr = end - start;
+                let sub = &design_slice[start * k..end * k];
+                handles.push(s.spawn(move || -> Result<(ColSumChunk, Vec<f64>)> {
+                    let mut l1 = vec![0.0_f64; k];
+                    let mut sum = vec![0.0_f64; k];
+                    let mut sq = vec![0.0_f64; k];
+                    let mut ones = inc_int;
+                    for r in 0..nr {
+                        let row = &sub[r * k..(r + 1) * k];
+                        if ones && row[0] != 1.0 {
+                            ones = false;
+                        }
+                        for j in 0..k {
+                            let v = row[j];
+                            if !v.is_finite() {
+                                return Err(IpwError::NonFiniteValue {
+                                    context: "propensity::fit_logistic_raw design".to_string(),
+                                    index: Some((start + r) * k + j),
+                                });
+                            }
+                            l1[j] += v.abs();
+                            sum[j] += v;
+                            sq[j] += v * v;
+                        }
+                    }
+                    Ok(((ones, l1, sum), sq))
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                match h.join() {
+                    Ok(res) => out.push(res),
+                    Err(_) => out.push(Err(IpwError::IoError {
+                        message: "worker thread panicked in logistic stats scan".to_string(),
+                    })),
+                }
+            }
+            out
+        });
+        let mut col_l1 = vec![0.0_f64; k];
+        let mut col_sum = vec![0.0_f64; k];
+        let mut col_sq = vec![0.0_f64; k];
+        let mut col0_is_ones = inc_int;
+        for res in parts {
+            let ((ones, l1, sum), sq) = res?;
+            col0_is_ones &= ones;
+            axpy_unrolled4(&mut col_l1, 1.0, &l1);
+            axpy_unrolled4(&mut col_sum, 1.0, &sum);
+            axpy_unrolled4(&mut col_sq, 1.0, &sq);
+        }
+        let col_mean: Vec<f64> = col_sum.iter().map(|&s| s / nf).collect();
+        let mean_ref = &col_mean;
+        let m2_parts: Vec<Vec<f64>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stats_threads);
+            for t in 0..stats_threads {
+                let start = t * chunk_rows;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_rows).min(n);
+                let nr = end - start;
+                let sub = &design_slice[start * k..end * k];
+                handles.push(s.spawn(move || {
+                    let mut m2 = vec![0.0_f64; k];
+                    for r in 0..nr {
+                        let row = &sub[r * k..(r + 1) * k];
+                        for j in 0..k {
+                            let d = row[j] - mean_ref[j];
+                            m2[j] += d * d;
+                        }
+                    }
+                    m2
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    out.push(v);
+                }
+            }
+            out
+        });
+        let mut col_m2 = vec![0.0_f64; k];
+        for p in m2_parts {
+            axpy_unrolled4(&mut col_m2, 1.0, &p);
+        }
+        (col_l1, col_mean, col_m2, col_sq, col0_is_ones)
+    };
 
     let mut n1 = 0usize;
     for (idx, &yi) in y_binary.iter().enumerate() {
@@ -476,7 +704,6 @@ pub fn fit_logistic_raw(
     // and covariates are poorly scaled/uncentered. Drops cond(H) by orders of magnitude on
     // real-world health covariates (age ~ 80, percentages 0..100, correlated log counts)
     // while preserving the exact MLE beta and covariance via back-transform A.
-    let nf = n as f64;
     let mut shift = vec![0.0_f64; k];
     let mut scale = vec![1.0_f64; k];
     let mut use_precond = false;
@@ -501,35 +728,65 @@ pub fn fit_logistic_raw(
         }
     }
 
-    let precond_design: Option<Matrix> = if use_precond {
+    let (precond_design, active_col_l1): (Option<Matrix>, Vec<f64>) = if use_precond {
         let mut s_data = vec![0.0_f64; n * k];
         let inv_scale: Vec<f64> = scale.iter().map(|&s| 1.0 / s).collect();
-        for r in 0..n {
-            let src = &design_slice[r * k..(r + 1) * k];
-            let dst = &mut s_data[r * k..(r + 1) * k];
-            for j in 0..k {
-                dst[j] = (src[j] - shift[j]) * inv_scale[j];
+        let p_threads = worker_count(n, 8192);
+        let l1 = if p_threads == 1 {
+            let mut l1_loc = vec![0.0_f64; k];
+            for r in 0..n {
+                let src = &design_slice[r * k..(r + 1) * k];
+                let dst = &mut s_data[r * k..(r + 1) * k];
+                for j in 0..k {
+                    let v = (src[j] - shift[j]) * inv_scale[j];
+                    dst[j] = v;
+                    l1_loc[j] += v.abs();
+                }
             }
-        }
-        Some(Matrix::from_vec(n, k, s_data)?)
+            l1_loc
+        } else {
+            let chunk_rows = n.div_ceil(p_threads);
+            let active_t = n.div_ceil(chunk_rows);
+            let mut l1_parts = vec![0.0_f64; active_t * k];
+            let shift_ref = &shift;
+            let inv_ref = &inv_scale;
+            thread::scope(|s| {
+                let mut rest_s = s_data.as_mut_slice();
+                let mut rest_l1 = l1_parts.as_mut_slice();
+                let mut start = 0usize;
+                while start < n && !rest_s.is_empty() {
+                    let take = chunk_rows.min(n - start);
+                    let (dst_slab, tail_s) = rest_s.split_at_mut(take * k);
+                    let (l1_slot, tail_l1) = rest_l1.split_at_mut(k);
+                    rest_s = tail_s;
+                    rest_l1 = tail_l1;
+                    let src_slab = &design_slice[start * k..(start + take) * k];
+                    s.spawn(move || {
+                        for r in 0..take {
+                            let src = &src_slab[r * k..(r + 1) * k];
+                            let dst = &mut dst_slab[r * k..(r + 1) * k];
+                            for j in 0..k {
+                                let v = (src[j] - shift_ref[j]) * inv_ref[j];
+                                dst[j] = v;
+                                l1_slot[j] += v.abs();
+                            }
+                        }
+                    });
+                    start += take;
+                }
+            });
+            let mut l1_tot = l1_parts[..k].to_vec();
+            for t in 1..active_t {
+                axpy_unrolled4(&mut l1_tot, 1.0, &l1_parts[t * k..(t + 1) * k]);
+            }
+            l1_tot
+        };
+        (Some(Matrix::from_vec(n, k, s_data)?), l1)
     } else {
-        None
+        (None, col_l1)
     };
 
     let active_design: &Matrix = precond_design.as_ref().unwrap_or(design);
-    let active_col_l1: Vec<f64> = if use_precond {
-        let mut l1 = vec![0.0_f64; k];
-        let s_slice = active_design.as_slice();
-        for r in 0..n {
-            let row = &s_slice[r * k..(r + 1) * k];
-            for j in 0..k {
-                l1[j] += row[j].abs();
-            }
-        }
-        l1
-    } else {
-        col_l1
-    };
     let scaled_grad_inf = |g: &[f64]| -> f64 {
         let mut m = 0.0_f64;
         for (&gv, &s) in g.iter().zip(active_col_l1.iter()) {
@@ -547,56 +804,98 @@ pub fn fit_logistic_raw(
         beta[0] = logit(p_hat)?;
     }
 
-    // Pre-allocated Newton-Raphson workspace buffers (reused across all iterations).
-    let mut eta = vec![0.0_f64; n];
-    let mut probs = vec![0.0_f64; n];
-    let mut eta_cand = vec![0.0_f64; n];
-    let mut probs_cand = vec![0.0_f64; n];
-    let mut w_buf = vec![0.0_f64; n];
-    let mut grad = vec![0.0_f64; k];
-    let mut grad_cand = vec![0.0_f64; k];
-    let mut beta_cand = vec![0.0_f64; k];
-    let mut tri_buf = vec![0.0_f64; k * (k + 1) / 2];
-    let mut thread_tri_buf = Vec::new();
-    let mut thread_grad_buf = Vec::new();
-    let mut fisher = Matrix::zeros(k, k);
+    // Pre-allocated Newton-Raphson workspace struct (zero inner-loop heap allocations).
+    // Uses a single persistent scoped worker pool with fused state+gradient+Fisher passes
+    // to eliminate repeated thread::scope spawns and halve DRAM reads per iteration.
+    let mut ws = LogisticSolverScratch::new(n, k);
+    let tri_len = k * (k + 1) / 2;
+    let sq_len = k * k;
+    let fill_fisher_from_tri = |tri: &[f64], fisher_out: &mut Matrix| {
+        let f_slice = fisher_out.as_mut_slice();
+        let mut idx = 0usize;
+        for a in 0..k {
+            for b in a..k {
+                let v = tri[idx];
+                idx += 1;
+                f_slice[a * k + b] = v;
+                f_slice[b * k + a] = v;
+            }
+        }
+        if config.ridge_lambda > 0.0 {
+            let start = if config.include_intercept { 1 } else { 0 };
+            for j in start..k {
+                f_slice[j * k + j] += config.ridge_lambda;
+            }
+        }
+    };
 
-    let (mut ll_unpen, mut ll_pen) = eval_logistic_state_and_grad_into(
-        active_design,
-        y_binary,
-        &beta,
-        config.ridge_lambda,
-        config.include_intercept,
-        &mut eta,
-        &mut probs,
-        &mut grad,
-        &mut thread_grad_buf,
-    );
-    let mut grad_inf = inf_norm(&grad);
-
-    let mut converged = grad_inf <= config.grad_tol;
+    let mut ll_unpen = 0.0_f64;
+    let mut ll_pen = 0.0_f64;
+    let mut grad_inf = 0.0_f64;
+    let mut converged = false;
     let mut iterations = 0usize;
+    let mut brier_sum = 0.0_f64;
+    let mut meat_active = Matrix::zeros(k, k);
 
-    if !converged {
-        for iter in 1..=config.max_iter {
-            iterations = iter;
-            build_fisher_info_into(
-                active_design,
-                &probs,
-                config.ridge_lambda,
-                config.include_intercept,
-                &mut w_buf,
-                &mut tri_buf,
-                &mut thread_tri_buf,
-                &mut fisher,
-            )?;
+    let pool_threads = worker_count(n, 4096);
+    let active_slice = active_design.as_slice();
+    let solve_res: Result<()> = if pool_threads == 1 {
+        let mut sq_loc = vec![0.0_f64; sq_len];
+        let eval_fused = |b_vec: &[f64],
+                          eta_dst: &mut [f64],
+                          p_dst: &mut [f64],
+                          w_dst: &mut [f64],
+                          g_dst: &mut [f64],
+                          tri_dst: &mut [f64],
+                          sq_dst: &mut [f64]|
+         -> (f64, f64) {
+            let llu = eval_logistic_state_grad_fisher_chunk(
+                active_slice,
+                y_binary,
+                b_vec,
+                k,
+                eta_dst,
+                p_dst,
+                w_dst,
+                g_dst,
+                sq_dst,
+                tri_dst,
+                true,
+            );
+            if config.ridge_lambda > 0.0 {
+                let start = if config.include_intercept { 1 } else { 0 };
+                for j in start..k {
+                    g_dst[j] -= config.ridge_lambda * b_vec[j];
+                }
+            }
+            (
+                llu,
+                llu - ridge_penalty_term(b_vec, config.ridge_lambda, config.include_intercept),
+            )
+        };
+        let (llu0, llp0) = eval_fused(
+            &beta,
+            &mut ws.eta,
+            &mut ws.probs,
+            &mut ws.w_buf,
+            &mut ws.grad,
+            &mut ws.tri_buf,
+            &mut sq_loc,
+        );
+        ll_unpen = llu0;
+        ll_pen = llp0;
+        fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+        grad_inf = inf_norm(&ws.grad);
+        converged = grad_inf <= config.grad_tol;
 
-            let max_abs_eta = inf_norm(&eta);
-            let max_abs_beta = inf_norm(&beta);
-
-            let delta = match solve_spd_robust(&fisher, &grad) {
-                Ok(d) => d,
-                Err(_) => {
+        if !converged {
+            for iter in 1..=config.max_iter {
+                iterations = iter;
+                let max_abs_eta = inf_norm(&ws.eta);
+                let max_abs_beta = inf_norm(&beta);
+                if solve_spd_robust_into(&ws.fisher, &ws.grad, &mut ws.delta, &mut ws.spd_scratch)
+                    .is_err()
+                {
                     if config.ridge_lambda == 0.0 && max_abs_eta > 25.0 && iter > 1 {
                         return Err(IpwError::QuasiCompleteSeparation {
                             max_linear_predictor: max_abs_eta,
@@ -608,158 +907,652 @@ pub fn fit_logistic_raw(
                         ),
                     });
                 }
-            };
-
-            let newton_step_inf = inf_norm(&delta);
-            let dir_deriv = dot(&grad, &delta)?;
-            if !dir_deriv.is_finite() || dir_deriv <= 0.0 {
-                if grad_inf <= config.grad_tol
-                    || scaled_grad_inf(&grad) <= config.grad_tol.min(1e-12)
-                {
-                    converged = true;
-                    break;
-                }
-                return Err(IpwError::ConvergenceFailed {
-                    algorithm: "logistic_mle".to_string(),
-                    iterations: iter,
-                    residual: grad_inf,
-                });
-            }
-
-            // Armijo backtracking line search reusing workspace buffers:
-            // Try full Newton step (step=1.0) with fused state+grad evaluation so accepted
-            // full steps avoid a second pass over the design matrix. Allow 16-ULP roundoff
-            // tolerance near the exact optimum so tiny Newton steps are not rejected by
-            // floating-point quantization of large log-likelihood sums.
-            let mut step = 1.0_f64;
-            let c1 = 1e-4_f64;
-            let prev_ll_pen = ll_pen;
-            let ll_eps = 16.0 * f64::EPSILON * (1.0 + ll_pen.abs());
-            beta_cand.copy_from_slice(&beta);
-            axpy_unrolled4(&mut beta_cand, 1.0, &delta);
-            let (ll_u_full, ll_p_full) = eval_logistic_state_and_grad_into(
-                active_design,
-                y_binary,
-                &beta_cand,
-                config.ridge_lambda,
-                config.include_intercept,
-                &mut eta_cand,
-                &mut probs_cand,
-                &mut grad_cand,
-                &mut thread_grad_buf,
-            );
-            if ll_p_full.is_finite()
-                && (ll_p_full >= ll_pen + c1 * dir_deriv
-                    || (newton_step_inf <= 1e-6 && ll_p_full >= ll_pen - ll_eps))
-            {
-                beta.copy_from_slice(&beta_cand);
-                std::mem::swap(&mut eta, &mut eta_cand);
-                std::mem::swap(&mut probs, &mut probs_cand);
-                std::mem::swap(&mut grad, &mut grad_cand);
-                ll_unpen = ll_u_full;
-                ll_pen = ll_p_full;
-            } else {
-                step = 0.5;
-                let mut accepted = false;
-                for _ in 1..40 {
-                    beta_cand.copy_from_slice(&beta);
-                    axpy_unrolled4(&mut beta_cand, step, &delta);
-                    let (_ll_u_cand, ll_p_cand) = eval_logistic_ll_only(
-                        active_design,
-                        y_binary,
-                        &beta_cand,
-                        config.ridge_lambda,
-                        config.include_intercept,
-                    );
-                    if ll_p_cand.is_finite() && ll_p_cand >= ll_pen + c1 * step * dir_deriv {
-                        accepted = true;
+                let newton_step_inf = inf_norm(&ws.delta);
+                let dir_deriv = dot(&ws.grad, &ws.delta)?;
+                if !dir_deriv.is_finite() || dir_deriv <= 0.0 {
+                    if grad_inf <= config.grad_tol
+                        || scaled_grad_inf(&ws.grad) <= config.grad_tol.min(1e-12)
+                    {
+                        converged = true;
                         break;
                     }
-                    step *= 0.5;
+                    return Err(IpwError::ConvergenceFailed {
+                        algorithm: "logistic_mle".to_string(),
+                        iterations: iter,
+                        residual: grad_inf,
+                    });
                 }
-                if !accepted {
-                    beta_cand.copy_from_slice(&beta);
-                    axpy_unrolled4(&mut beta_cand, step, &delta);
-                    let (_ll_u_cand, ll_p_cand) = eval_logistic_ll_only(
-                        active_design,
-                        y_binary,
-                        &beta_cand,
-                        config.ridge_lambda,
-                        config.include_intercept,
-                    );
-                    if !(ll_p_cand.is_finite() && ll_p_cand >= ll_pen - ll_eps) {
-                        if config.ridge_lambda == 0.0 && max_abs_eta > 35.0 && max_abs_beta > 50.0 {
-                            return Err(IpwError::QuasiCompleteSeparation {
-                                max_linear_predictor: max_abs_eta,
+
+                let mut step = 1.0_f64;
+                let c1 = 1e-4_f64;
+                let prev_ll_pen = ll_pen;
+                let ll_eps = 16.0 * f64::EPSILON * (1.0 + ll_pen.abs());
+                ws.beta_cand.copy_from_slice(&beta);
+                axpy_unrolled4(&mut ws.beta_cand, 1.0, &ws.delta);
+                let (ll_u_full, ll_p_full) = eval_fused(
+                    &ws.beta_cand,
+                    &mut ws.eta_cand,
+                    &mut ws.probs_cand,
+                    &mut ws.w_cand,
+                    &mut ws.grad_cand,
+                    &mut ws.tri_buf,
+                    &mut sq_loc,
+                );
+                if ll_p_full.is_finite()
+                    && (ll_p_full >= ll_pen + c1 * dir_deriv
+                        || (newton_step_inf <= 1e-6 && ll_p_full >= ll_pen - ll_eps))
+                {
+                    beta.copy_from_slice(&ws.beta_cand);
+                    std::mem::swap(&mut ws.eta, &mut ws.eta_cand);
+                    std::mem::swap(&mut ws.probs, &mut ws.probs_cand);
+                    std::mem::swap(&mut ws.w_buf, &mut ws.w_cand);
+                    std::mem::swap(&mut ws.grad, &mut ws.grad_cand);
+                    fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+                    ll_unpen = ll_u_full;
+                    ll_pen = ll_p_full;
+                } else {
+                    step = 0.5;
+                    let mut accepted = false;
+                    for _ in 1..40 {
+                        ws.beta_cand.copy_from_slice(&beta);
+                        axpy_unrolled4(&mut ws.beta_cand, step, &ws.delta);
+                        let ll_u_c =
+                            eval_logistic_ll_chunk(active_slice, y_binary, &ws.beta_cand, k);
+                        let ll_p_c = ll_u_c
+                            - ridge_penalty_term(
+                                &ws.beta_cand,
+                                config.ridge_lambda,
+                                config.include_intercept,
+                            );
+                        if ll_p_c.is_finite() && ll_p_c >= ll_pen + c1 * step * dir_deriv {
+                            accepted = true;
+                            break;
+                        }
+                        step *= 0.5;
+                    }
+                    if !accepted {
+                        ws.beta_cand.copy_from_slice(&beta);
+                        axpy_unrolled4(&mut ws.beta_cand, step, &ws.delta);
+                        let ll_u_c =
+                            eval_logistic_ll_chunk(active_slice, y_binary, &ws.beta_cand, k);
+                        let ll_p_c = ll_u_c
+                            - ridge_penalty_term(
+                                &ws.beta_cand,
+                                config.ridge_lambda,
+                                config.include_intercept,
+                            );
+                        if !(ll_p_c.is_finite() && ll_p_c >= ll_pen - ll_eps) {
+                            if config.ridge_lambda == 0.0
+                                && max_abs_eta > 35.0
+                                && max_abs_beta > 50.0
+                            {
+                                return Err(IpwError::QuasiCompleteSeparation {
+                                    max_linear_predictor: max_abs_eta,
+                                });
+                            }
+                            return Err(IpwError::ConvergenceFailed {
+                                algorithm: "logistic_mle".to_string(),
+                                iterations: iter,
+                                residual: grad_inf,
                             });
                         }
-                        return Err(IpwError::ConvergenceFailed {
-                            algorithm: "logistic_mle".to_string(),
-                            iterations: iter,
-                            residual: grad_inf,
+                    }
+                    beta.copy_from_slice(&ws.beta_cand);
+                    let (llu, llp) = eval_fused(
+                        &beta,
+                        &mut ws.eta,
+                        &mut ws.probs,
+                        &mut ws.w_buf,
+                        &mut ws.grad,
+                        &mut ws.tri_buf,
+                        &mut sq_loc,
+                    );
+                    fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+                    ll_unpen = llu;
+                    ll_pen = llp;
+                }
+
+                let step_inf = step * newton_step_inf;
+                let rel_newton_step = newton_step_inf / (1.0 + inf_norm(&beta));
+                grad_inf = inf_norm(&ws.grad);
+
+                let new_max_eta = inf_norm(&ws.eta);
+                let new_max_beta = inf_norm(&beta);
+                if config.ridge_lambda == 0.0 && new_max_eta > 30.0 {
+                    if (new_max_beta > 50.0 && ll_unpen > -1e-8) || new_max_beta > 200.0 {
+                        return Err(IpwError::QuasiCompleteSeparation {
+                            max_linear_predictor: new_max_eta,
+                        });
+                    }
+                    if cholesky_decompose_into(&ws.fisher, &mut ws.spd_scratch.l).is_err() {
+                        return Err(IpwError::QuasiCompleteSeparation {
+                            max_linear_predictor: new_max_eta,
                         });
                     }
                 }
-                beta.copy_from_slice(&beta_cand);
-                let state = eval_logistic_state_and_grad_into(
-                    active_design,
-                    y_binary,
-                    &beta,
-                    config.ridge_lambda,
-                    config.include_intercept,
-                    &mut eta,
-                    &mut probs,
-                    &mut grad,
-                    &mut thread_grad_buf,
-                );
-                ll_unpen = state.0;
-                ll_pen = state.1;
-            }
 
-            let step_inf = step * newton_step_inf;
-            let rel_newton_step = newton_step_inf / (1.0 + inf_norm(&beta));
-            grad_inf = inf_norm(&grad);
-
-            let new_max_eta = inf_norm(&eta);
-            let new_max_beta = inf_norm(&beta);
-            if config.ridge_lambda == 0.0 && new_max_eta > 30.0 {
-                if (new_max_beta > 50.0 && ll_unpen > -1e-8) || new_max_beta > 200.0 {
-                    return Err(IpwError::QuasiCompleteSeparation {
-                        max_linear_predictor: new_max_eta,
-                    });
+                let rel_ll = (ll_pen - prev_ll_pen).abs() / (1.0 + prev_ll_pen.abs());
+                let s_grad = scaled_grad_inf(&ws.grad);
+                let grad_ok = grad_inf <= config.grad_tol || s_grad <= config.grad_tol.min(1e-12);
+                let step_ok = (newton_step_inf <= config.step_tol && step_inf <= config.step_tol)
+                    || (rel_newton_step <= config.step_tol && grad_ok)
+                    || (rel_newton_step <= 10.0 * config.step_tol && s_grad <= 1e-13);
+                if step_ok && grad_ok && rel_ll <= config.rel_ll_tol {
+                    converged = true;
+                    break;
                 }
-                build_fisher_info_into(
-                    active_design,
-                    &probs,
-                    config.ridge_lambda,
-                    config.include_intercept,
-                    &mut w_buf,
-                    &mut tri_buf,
-                    &mut thread_tri_buf,
-                    &mut fisher,
-                )?;
-                if cholesky_decompose(&fisher).is_err() {
-                    return Err(IpwError::QuasiCompleteSeparation {
-                        max_linear_predictor: new_max_eta,
-                    });
-                }
-            }
-
-            let rel_ll = (ll_pen - prev_ll_pen).abs() / (1.0 + prev_ll_pen.abs());
-            let s_grad = scaled_grad_inf(&grad);
-            let grad_ok = grad_inf <= config.grad_tol || s_grad <= config.grad_tol.min(1e-12);
-            let step_ok = (newton_step_inf <= config.step_tol && step_inf <= config.step_tol)
-                || (rel_newton_step <= config.step_tol && grad_ok)
-                || (rel_newton_step <= 10.0 * config.step_tol && s_grad <= 1e-13);
-            if step_ok && grad_ok && rel_ll <= config.rel_ll_tol {
-                converged = true;
-                break;
             }
         }
-    }
+        if converged {
+            brier_sum = eval_logistic_meat_chunk(
+                active_slice,
+                y_binary,
+                &ws.probs,
+                &mut ws.w_buf,
+                k,
+                &mut sq_loc,
+                &mut ws.tri_buf,
+            );
+            let m_slice = meat_active.as_mut_slice();
+            let mut idx = 0usize;
+            for a in 0..k {
+                for b in a..k {
+                    let v = ws.tri_buf[idx];
+                    idx += 1;
+                    m_slice[a * k + b] = v;
+                    m_slice[b * k + a] = v;
+                }
+            }
+        }
+        Ok(())
+    } else {
+        let chunk_rows = n.div_ceil(pool_threads);
+        let active_threads = n.div_ceil(chunk_rows);
+        let shared = (
+            Mutex::new(LogitPoolShared {
+                generation: 0,
+                done_count: 0,
+                cmd: LogitCmd::Idle,
+                beta: vec![0.0_f64; k],
+                chunk_ll: vec![0.0_f64; active_threads],
+                chunk_grad: vec![vec![0.0_f64; k]; active_threads],
+                chunk_tri: vec![vec![0.0_f64; tri_len]; active_threads],
+            }),
+            Condvar::new(),
+        );
+        thread::scope(|s| {
+            let main_take = chunk_rows.min(n);
+            let (main_eta, mut rest_eta) = ws.eta.split_at_mut(main_take);
+            let (main_probs, mut rest_probs) = ws.probs.split_at_mut(main_take);
+            let (main_w, mut rest_w) = ws.w_buf.split_at_mut(main_take);
+            let (main_eta_c, mut rest_eta_c) = ws.eta_cand.split_at_mut(main_take);
+            let (main_probs_c, mut rest_probs_c) = ws.probs_cand.split_at_mut(main_take);
+            let (main_w_c, mut rest_w_c) = ws.w_cand.split_at_mut(main_take);
+            let main_x = &active_slice[..main_take * k];
+            let main_y = &y_binary[..main_take];
+
+            let mut workers = Vec::with_capacity(active_threads.saturating_sub(1));
+            let mut start = main_take;
+            for tid in 1..active_threads {
+                let take = chunk_rows.min(n - start);
+                let (e_ch, te) = rest_eta.split_at_mut(take);
+                let (p_ch, tp) = rest_probs.split_at_mut(take);
+                let (w_ch, tw) = rest_w.split_at_mut(take);
+                let (ec_ch, tec) = rest_eta_c.split_at_mut(take);
+                let (pc_ch, tpc) = rest_probs_c.split_at_mut(take);
+                let (wc_ch, twc) = rest_w_c.split_at_mut(take);
+                rest_eta = te;
+                rest_probs = tp;
+                rest_w = tw;
+                rest_eta_c = tec;
+                rest_probs_c = tpc;
+                rest_w_c = twc;
+                let sub_x = &active_slice[start * k..(start + take) * k];
+                let sub_y = &y_binary[start..start + take];
+                let shared_ref = &shared;
+                workers.push(s.spawn(move || {
+                    let mut my_gen = 0usize;
+                    let mut b_loc = vec![0.0_f64; k];
+                    let mut g_loc = vec![0.0_f64; k];
+                    let mut sq_loc = vec![0.0_f64; sq_len];
+                    let mut tri_loc = vec![0.0_f64; tri_len];
+                    let mut swapped = false;
+                    loop {
+                        let cmd = {
+                            let (mtx, cvar) = shared_ref;
+                            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.generation == my_gen {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            my_gen = st.generation;
+                            if matches!(
+                                st.cmd,
+                                LogitCmd::EvalStateGradFisher { .. } | LogitCmd::EvalLlOnly
+                            ) {
+                                b_loc.copy_from_slice(&st.beta);
+                            }
+                            st.cmd
+                        };
+                        match cmd {
+                            LogitCmd::Idle => {}
+                            LogitCmd::Done => break,
+                            LogitCmd::EvalStateGradFisher {
+                                use_cand,
+                                build_fisher,
+                            } => {
+                                let (e_dst, p_dst, w_dst) = if use_cand ^ swapped {
+                                    (&mut *ec_ch, &mut *pc_ch, &mut *wc_ch)
+                                } else {
+                                    (&mut *e_ch, &mut *p_ch, &mut *w_ch)
+                                };
+                                let ll_v = eval_logistic_state_grad_fisher_chunk(
+                                    sub_x,
+                                    sub_y,
+                                    &b_loc,
+                                    k,
+                                    e_dst,
+                                    p_dst,
+                                    w_dst,
+                                    &mut g_loc,
+                                    &mut sq_loc,
+                                    &mut tri_loc,
+                                    build_fisher,
+                                );
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.chunk_ll[tid] = ll_v;
+                                st.chunk_grad[tid].copy_from_slice(&g_loc);
+                                if build_fisher {
+                                    st.chunk_tri[tid].copy_from_slice(&tri_loc);
+                                }
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                            LogitCmd::EvalLlOnly => {
+                                let ll_v = eval_logistic_ll_chunk(sub_x, sub_y, &b_loc, k);
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.chunk_ll[tid] = ll_v;
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                            LogitCmd::EvalMeat => {
+                                let (_, p_cur, w_cur) = if swapped {
+                                    (&mut *ec_ch, &mut *pc_ch, &mut *wc_ch)
+                                } else {
+                                    (&mut *e_ch, &mut *p_ch, &mut *w_ch)
+                                };
+                                let br = eval_logistic_meat_chunk(
+                                    sub_x,
+                                    sub_y,
+                                    p_cur,
+                                    w_cur,
+                                    k,
+                                    &mut sq_loc,
+                                    &mut tri_loc,
+                                );
+                                let (mtx, cvar) = shared_ref;
+                                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                st.chunk_ll[tid] = br;
+                                st.chunk_tri[tid].copy_from_slice(&tri_loc);
+                                st.done_count += 1;
+                                if st.done_count == active_threads - 1 {
+                                    cvar.notify_all();
+                                }
+                            }
+                        }
+                        if matches!(cmd, LogitCmd::EvalStateGradFisher { use_cand: true, .. }) {
+                            // Master notifies via commit flag? Simpler: track via separate swap command isn't needed if we keep fixed buffers; see note below.
+                            swapped = false;
+                        }
+                    }
+                }));
+                start += take;
+            }
+
+            let mut main_g = vec![0.0_f64; k];
+            let mut main_sq = vec![0.0_f64; sq_len];
+            let mut main_tri = vec![0.0_f64; tri_len];
+
+            let eval_all = |b_vec: &[f64],
+                            use_cand: bool,
+                            build_fisher: bool,
+                            m_eta: &mut [f64],
+                            m_probs: &mut [f64],
+                            m_w: &mut [f64],
+                            m_g: &mut [f64],
+                            m_sq: &mut [f64],
+                            m_tri: &mut [f64],
+                            g_out: &mut [f64],
+                            tri_out: &mut [f64]|
+             -> (f64, f64) {
+                {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    st.beta.copy_from_slice(b_vec);
+                    st.cmd = LogitCmd::EvalStateGradFisher {
+                        use_cand,
+                        build_fisher,
+                    };
+                    st.done_count = 0;
+                    st.generation += 1;
+                    cvar.notify_all();
+                }
+                let ll0 = eval_logistic_state_grad_fisher_chunk(
+                    main_x,
+                    main_y,
+                    b_vec,
+                    k,
+                    m_eta,
+                    m_probs,
+                    m_w,
+                    m_g,
+                    m_sq,
+                    m_tri,
+                    build_fisher,
+                );
+                let llu = {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.done_count < active_threads - 1 {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.chunk_ll[0] = ll0;
+                    g_out.copy_from_slice(m_g);
+                    if build_fisher {
+                        tri_out.copy_from_slice(m_tri);
+                    }
+                    for tid in 1..active_threads {
+                        axpy_unrolled4(g_out, 1.0, &st.chunk_grad[tid]);
+                        if build_fisher {
+                            axpy_unrolled4(tri_out, 1.0, &st.chunk_tri[tid]);
+                        }
+                    }
+                    neumaier_sum(&st.chunk_ll)
+                };
+                if config.ridge_lambda > 0.0 {
+                    let start = if config.include_intercept { 1 } else { 0 };
+                    for j in start..k {
+                        g_out[j] -= config.ridge_lambda * b_vec[j];
+                    }
+                }
+                (
+                    llu,
+                    llu - ridge_penalty_term(b_vec, config.ridge_lambda, config.include_intercept),
+                )
+            };
+
+            let eval_ll_all = |b_vec: &[f64]| -> (f64, f64) {
+                {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    st.beta.copy_from_slice(b_vec);
+                    st.cmd = LogitCmd::EvalLlOnly;
+                    st.done_count = 0;
+                    st.generation += 1;
+                    cvar.notify_all();
+                }
+                let ll0 = eval_logistic_ll_chunk(main_x, main_y, b_vec, k);
+                let llu = {
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.done_count < active_threads - 1 {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.chunk_ll[0] = ll0;
+                    neumaier_sum(&st.chunk_ll)
+                };
+                (
+                    llu,
+                    llu - ridge_penalty_term(b_vec, config.ridge_lambda, config.include_intercept),
+                )
+            };
+
+            let mut master_res: Result<()> = (|| {
+                let (llu0, llp0) = eval_all(
+                    &beta,
+                    false,
+                    true,
+                    main_eta,
+                    main_probs,
+                    main_w,
+                    &mut main_g,
+                    &mut main_sq,
+                    &mut main_tri,
+                    &mut ws.grad,
+                    &mut ws.tri_buf,
+                );
+                ll_unpen = llu0;
+                ll_pen = llp0;
+                fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+                grad_inf = inf_norm(&ws.grad);
+                converged = grad_inf <= config.grad_tol;
+
+                if !converged {
+                    for iter in 1..=config.max_iter {
+                        iterations = iter;
+                        let max_abs_eta = inf_norm(main_eta);
+                        let max_abs_beta = inf_norm(&beta);
+                        if solve_spd_robust_into(
+                            &ws.fisher,
+                            &ws.grad,
+                            &mut ws.delta,
+                            &mut ws.spd_scratch,
+                        )
+                        .is_err()
+                        {
+                            if config.ridge_lambda == 0.0 && max_abs_eta > 25.0 && iter > 1 {
+                                return Err(IpwError::QuasiCompleteSeparation {
+                                    max_linear_predictor: max_abs_eta,
+                                });
+                            }
+                            return Err(IpwError::SingularMatrix {
+                                context: format!(
+                                    "propensity::fit_logistic_raw Fisher information singular at iter {iter}"
+                                ),
+                            });
+                        }
+                        let newton_step_inf = inf_norm(&ws.delta);
+                        let dir_deriv = dot(&ws.grad, &ws.delta)?;
+                        if !dir_deriv.is_finite() || dir_deriv <= 0.0 {
+                            if grad_inf <= config.grad_tol
+                                || scaled_grad_inf(&ws.grad) <= config.grad_tol.min(1e-12)
+                            {
+                                converged = true;
+                                break;
+                            }
+                            return Err(IpwError::ConvergenceFailed {
+                                algorithm: "logistic_mle".to_string(),
+                                iterations: iter,
+                                residual: grad_inf,
+                            });
+                        }
+
+                        let mut step = 1.0_f64;
+                        let c1 = 1e-4_f64;
+                        let prev_ll_pen = ll_pen;
+                        let ll_eps = 16.0 * f64::EPSILON * (1.0 + ll_pen.abs());
+                        ws.beta_cand.copy_from_slice(&beta);
+                        axpy_unrolled4(&mut ws.beta_cand, 1.0, &ws.delta);
+                        let (_ll_u_full, ll_p_full) = eval_ll_all(&ws.beta_cand);
+                        if ll_p_full.is_finite()
+                            && (ll_p_full >= ll_pen + c1 * dir_deriv
+                                || (newton_step_inf <= 1e-6 && ll_p_full >= ll_pen - ll_eps))
+                        {
+                            beta.copy_from_slice(&ws.beta_cand);
+                            let (llu, llp) = eval_all(
+                                &beta,
+                                false,
+                                true,
+                                main_eta,
+                                main_probs,
+                                main_w,
+                                &mut main_g,
+                                &mut main_sq,
+                                &mut main_tri,
+                                &mut ws.grad,
+                                &mut ws.tri_buf,
+                            );
+                            fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+                            ll_unpen = llu;
+                            ll_pen = llp;
+                        } else {
+                            step = 0.5;
+                            let mut accepted = false;
+                            for _ in 1..40 {
+                                ws.beta_cand.copy_from_slice(&beta);
+                                axpy_unrolled4(&mut ws.beta_cand, step, &ws.delta);
+                                let (_llu_c, llp_c) = eval_ll_all(&ws.beta_cand);
+                                if llp_c.is_finite() && llp_c >= ll_pen + c1 * step * dir_deriv {
+                                    accepted = true;
+                                    break;
+                                }
+                                step *= 0.5;
+                            }
+                            if !accepted {
+                                ws.beta_cand.copy_from_slice(&beta);
+                                axpy_unrolled4(&mut ws.beta_cand, step, &ws.delta);
+                                let (_llu_c, llp_c) = eval_ll_all(&ws.beta_cand);
+                                if !(llp_c.is_finite() && llp_c >= ll_pen - ll_eps) {
+                                    if config.ridge_lambda == 0.0
+                                        && max_abs_eta > 35.0
+                                        && max_abs_beta > 50.0
+                                    {
+                                        return Err(IpwError::QuasiCompleteSeparation {
+                                            max_linear_predictor: max_abs_eta,
+                                        });
+                                    }
+                                    return Err(IpwError::ConvergenceFailed {
+                                        algorithm: "logistic_mle".to_string(),
+                                        iterations: iter,
+                                        residual: grad_inf,
+                                    });
+                                }
+                            }
+                            beta.copy_from_slice(&ws.beta_cand);
+                            let (llu, llp) = eval_all(
+                                &beta,
+                                false,
+                                true,
+                                main_eta,
+                                main_probs,
+                                main_w,
+                                &mut main_g,
+                                &mut main_sq,
+                                &mut main_tri,
+                                &mut ws.grad,
+                                &mut ws.tri_buf,
+                            );
+                            fill_fisher_from_tri(&ws.tri_buf, &mut ws.fisher);
+                            ll_unpen = llu;
+                            ll_pen = llp;
+                        }
+                        let _ = (main_eta_c.len(), main_probs_c.len(), main_w_c.len());
+
+                        let step_inf = step * newton_step_inf;
+                        let rel_newton_step = newton_step_inf / (1.0 + inf_norm(&beta));
+                        grad_inf = inf_norm(&ws.grad);
+
+                        let new_max_eta = inf_norm(main_eta);
+                        let new_max_beta = inf_norm(&beta);
+                        if config.ridge_lambda == 0.0 && new_max_eta > 30.0 {
+                            if (new_max_beta > 50.0 && ll_unpen > -1e-8) || new_max_beta > 200.0 {
+                                return Err(IpwError::QuasiCompleteSeparation {
+                                    max_linear_predictor: new_max_eta,
+                                });
+                            }
+                            if cholesky_decompose_into(&ws.fisher, &mut ws.spd_scratch.l).is_err() {
+                                return Err(IpwError::QuasiCompleteSeparation {
+                                    max_linear_predictor: new_max_eta,
+                                });
+                            }
+                        }
+
+                        let rel_ll = (ll_pen - prev_ll_pen).abs() / (1.0 + prev_ll_pen.abs());
+                        let s_grad = scaled_grad_inf(&ws.grad);
+                        let grad_ok =
+                            grad_inf <= config.grad_tol || s_grad <= config.grad_tol.min(1e-12);
+                        let step_ok = (newton_step_inf <= config.step_tol
+                            && step_inf <= config.step_tol)
+                            || (rel_newton_step <= config.step_tol && grad_ok)
+                            || (rel_newton_step <= 10.0 * config.step_tol && s_grad <= 1e-13);
+                        if step_ok && grad_ok && rel_ll <= config.rel_ll_tol {
+                            converged = true;
+                            break;
+                        }
+                    }
+                }
+
+                if converged {
+                    // Compute Brier score + HC0 meat matrix reusing the same persistent pool!
+                    {
+                        let (mtx, cvar) = &shared;
+                        let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        st.cmd = LogitCmd::EvalMeat;
+                        st.done_count = 0;
+                        st.generation += 1;
+                        cvar.notify_all();
+                    }
+                    let br0 = eval_logistic_meat_chunk(
+                        main_x,
+                        main_y,
+                        main_probs,
+                        main_w,
+                        k,
+                        &mut main_sq,
+                        &mut main_tri,
+                    );
+                    let (mtx, cvar) = &shared;
+                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.done_count < active_threads - 1 {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.chunk_ll[0] = br0;
+                    ws.tri_buf.copy_from_slice(&main_tri);
+                    for tid in 1..active_threads {
+                        axpy_unrolled4(&mut ws.tri_buf, 1.0, &st.chunk_tri[tid]);
+                    }
+                    brier_sum = neumaier_sum(&st.chunk_ll);
+                    let m_slice = meat_active.as_mut_slice();
+                    let mut idx = 0usize;
+                    for a in 0..k {
+                        for b in a..k {
+                            let v = ws.tri_buf[idx];
+                            idx += 1;
+                            m_slice[a * k + b] = v;
+                            m_slice[b * k + a] = v;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+
+            {
+                let (mtx, cvar) = &shared;
+                let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                st.cmd = LogitCmd::Done;
+                st.generation += 1;
+                cvar.notify_all();
+            }
+            for h in workers {
+                if h.join().is_err() && master_res.is_ok() {
+                    master_res = Err(IpwError::IoError {
+                        message: "worker thread panicked in propensity::fit_logistic_raw"
+                            .to_string(),
+                    });
+                }
+            }
+            master_res
+        })
+    };
+    solve_res?;
 
     if !converged {
-        let max_abs_eta = inf_norm(&eta);
+        let max_abs_eta = inf_norm(&ws.eta);
         let max_abs_beta = inf_norm(&beta);
         if config.ridge_lambda == 0.0 && max_abs_eta > 35.0 && max_abs_beta > 50.0 {
             return Err(IpwError::QuasiCompleteSeparation {
@@ -773,20 +1566,10 @@ pub fn fit_logistic_raw(
         });
     }
 
-    build_fisher_info_into(
-        active_design,
-        &probs,
-        config.ridge_lambda,
-        config.include_intercept,
-        &mut w_buf,
-        &mut tri_buf,
-        &mut thread_tri_buf,
-        &mut fisher,
-    )?;
-    let cov_mle_active = match cholesky_inverse(&fisher).or_else(|_| lu_inverse(&fisher)) {
+    let cov_mle_active = match cholesky_inverse(&ws.fisher).or_else(|_| lu_inverse(&ws.fisher)) {
         Ok(cov) => cov,
         Err(err) => {
-            let max_abs_eta = inf_norm(&eta);
+            let max_abs_eta = inf_norm(&ws.eta);
             if config.ridge_lambda == 0.0 && max_abs_eta > 25.0 {
                 return Err(IpwError::QuasiCompleteSeparation {
                     max_linear_predictor: max_abs_eta,
@@ -796,22 +1579,8 @@ pub fn fit_logistic_raw(
         }
     };
 
-    // Reuse w_buf for squared residuals and meat matrix accumulation.
     let mut brier_acc = NeumaierAccumulator::new();
-    for ((w_slot, &yi), &pi) in w_buf.iter_mut().zip(y_binary.iter()).zip(probs.iter()) {
-        let r = (yi as f64) - pi;
-        let r2 = r * r;
-        *w_slot = r2;
-        brier_acc.add(r2);
-    }
-    let mut meat_active = Matrix::zeros(k, k);
-    weighted_gram_into_reusable(
-        active_design,
-        &w_buf,
-        &mut tri_buf,
-        &mut thread_tri_buf,
-        &mut meat_active,
-    )?;
+    brier_acc.add(brier_sum);
     let cov_hc0_active = cov_mle_active
         .matmul(&meat_active)?
         .matmul(&cov_mle_active)?;
@@ -851,18 +1620,7 @@ pub fn fit_logistic_raw(
                 cov_hc0_orig.set(j, i, sh)?;
             }
         }
-        let mut fisher_orig = Matrix::zeros(k, k);
-        build_fisher_info_into(
-            design,
-            &probs,
-            config.ridge_lambda,
-            config.include_intercept,
-            &mut w_buf,
-            &mut tri_buf,
-            &mut thread_tri_buf,
-            &mut fisher_orig,
-        )?;
-        // Evaluate original-space linear predictor, probabilities, and score so that
+        // Evaluate original-space linear predictor, probabilities, weights, and score so that
         // grad_inf_norm reflects the true unpreconditioned score ||X^T (D - e)||_inf,
         // polishing with up to 2 Newton steps in original coordinates if needed.
         let (ll_u_orig, _) = eval_logistic_state_and_grad_into(
@@ -871,53 +1629,67 @@ pub fn fit_logistic_raw(
             &beta_orig,
             config.ridge_lambda,
             config.include_intercept,
-            &mut eta,
-            &mut probs,
-            &mut grad,
-            &mut thread_grad_buf,
+            &mut ws.eta,
+            &mut ws.probs,
+            &mut ws.w_buf,
+            &mut ws.grad,
+            &mut ws.thread_grad_buf,
+            &mut ws.thread_ll_buf,
         );
         ll_unpen = ll_u_orig;
-        grad_inf = inf_norm(&grad);
+        grad_inf = inf_norm(&ws.grad);
+        let mut fisher_orig = Matrix::zeros(k, k);
+        build_fisher_info_from_weights_into(
+            design,
+            &ws.w_buf,
+            config.ridge_lambda,
+            config.include_intercept,
+            &mut ws.tri_buf,
+            &mut ws.thread_tri_buf,
+            &mut fisher_orig,
+        )?;
         if grad_inf > config.grad_tol {
             for _ in 0..2 {
-                let step_orig = match cov_mle_orig.matvec(&grad) {
+                let step_orig = match cov_mle_orig.matvec(&ws.grad) {
                     Ok(s) => s,
                     Err(_) => break,
                 };
                 if !step_orig.iter().all(|v| v.is_finite()) {
                     break;
                 }
-                beta_cand.copy_from_slice(&beta_orig);
-                axpy_unrolled4(&mut beta_cand, 1.0, &step_orig);
+                ws.beta_cand.copy_from_slice(&beta_orig);
+                axpy_unrolled4(&mut ws.beta_cand, 1.0, &step_orig);
                 let (ll_u_cand, _) = eval_logistic_state_and_grad_into(
                     design,
                     y_binary,
-                    &beta_cand,
+                    &ws.beta_cand,
                     config.ridge_lambda,
                     config.include_intercept,
-                    &mut eta_cand,
-                    &mut probs_cand,
-                    &mut grad_cand,
-                    &mut thread_grad_buf,
+                    &mut ws.eta_cand,
+                    &mut ws.probs_cand,
+                    &mut ws.w_cand,
+                    &mut ws.grad_cand,
+                    &mut ws.thread_grad_buf,
+                    &mut ws.thread_ll_buf,
                 );
-                let g_cand = inf_norm(&grad_cand);
+                let g_cand = inf_norm(&ws.grad_cand);
                 if ll_u_cand.is_finite() && g_cand < grad_inf {
-                    beta_orig.copy_from_slice(&beta_cand);
-                    std::mem::swap(&mut eta, &mut eta_cand);
-                    std::mem::swap(&mut probs, &mut probs_cand);
-                    std::mem::swap(&mut grad, &mut grad_cand);
+                    beta_orig.copy_from_slice(&ws.beta_cand);
+                    std::mem::swap(&mut ws.eta, &mut ws.eta_cand);
+                    std::mem::swap(&mut ws.probs, &mut ws.probs_cand);
+                    std::mem::swap(&mut ws.w_buf, &mut ws.w_cand);
+                    std::mem::swap(&mut ws.grad, &mut ws.grad_cand);
                     ll_unpen = ll_u_cand;
                     grad_inf = g_cand;
                     iterations += 1;
                     // Refresh Fisher, covariance, and Brier score at polished iterate.
-                    build_fisher_info_into(
+                    build_fisher_info_from_weights_into(
                         design,
-                        &probs,
+                        &ws.w_buf,
                         config.ridge_lambda,
                         config.include_intercept,
-                        &mut w_buf,
-                        &mut tri_buf,
-                        &mut thread_tri_buf,
+                        &mut ws.tri_buf,
+                        &mut ws.thread_tri_buf,
                         &mut fisher_orig,
                     )?;
                     if let Ok(c_new) =
@@ -926,8 +1698,11 @@ pub fn fit_logistic_raw(
                         cov_mle_orig = c_new;
                     }
                     brier_acc = NeumaierAccumulator::new();
-                    for ((w_slot, &yi), &pi) in
-                        w_buf.iter_mut().zip(y_binary.iter()).zip(probs.iter())
+                    for ((w_slot, &yi), &pi) in ws
+                        .w_buf
+                        .iter_mut()
+                        .zip(y_binary.iter())
+                        .zip(ws.probs.iter())
                     {
                         let r = (yi as f64) - pi;
                         let r2 = r * r;
@@ -937,9 +1712,9 @@ pub fn fit_logistic_raw(
                     let mut meat_orig = Matrix::zeros(k, k);
                     weighted_gram_into_reusable(
                         design,
-                        &w_buf,
-                        &mut tri_buf,
-                        &mut thread_tri_buf,
+                        &ws.w_buf,
+                        &mut ws.tri_buf,
+                        &mut ws.thread_tri_buf,
                         &mut meat_orig,
                     )?;
                     cov_hc0_orig = cov_mle_orig.matmul(&meat_orig)?.matmul(&cov_mle_orig)?;
@@ -963,8 +1738,11 @@ pub fn fit_logistic_raw(
         }
         (beta_orig, fisher_orig, cov_mle_orig, cov_hc0_orig)
     } else {
-        (beta, fisher, cov_mle_active, cov_hc0_active)
+        (beta, ws.fisher, cov_mle_active, cov_hc0_active)
     };
+
+    let eta = ws.eta;
+    let probs = ws.probs;
 
     let mut se_mle = Vec::with_capacity(k);
     let mut se_hc0 = Vec::with_capacity(k);
